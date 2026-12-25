@@ -1,0 +1,1467 @@
+//! The cleaner: what it hears in a voice, and what it does about it.
+//!
+//! The signal is cut into overlapping frames of some 21 ms, every 5 ms. Each frame is described
+//! (how loud, how periodic, where its energy sits), and the frames wait a little under a tenth of
+//! a second before they leave, so that what is decided for one of them knows what follows it:
+//! a hiss that lasts is a breath, a hiss that turns into a note is a consonant.
+//!
+//! - **Noise** is what stays when nobody sings. Its spectrum is followed in the frames that are not
+//!   voiced (minima-controlled recursive averaging, Cohen and Berdugo 2002) and each band is turned
+//!   down by what the noise weighs in it (Wiener gain on the decision-directed estimate of Ephraim
+//!   and Malah 1984), never by more than asked.
+//! - **Breaths** are stretches without pitch, well under the level of the voice, that are not
+//!   sibilants and last.
+//! - **Sibilants** have more energy above 4 kHz than under; only that part is turned down.
+//! - **Pops** are bursts under 120 Hz that outweigh everything above them; only the bottom is
+//!   turned down.
+//! - **Gaps** are what is neither voice nor breath, away from any note.
+//! - **Mouth clicks** are dealt with before all that, see [`crate::declick`].
+
+use crate::declick::Declicker;
+use realfft::num_complex::Complex;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+/// What a frame was taken for; several can hold at once.
+pub mod kind {
+    pub const VOICE: u8 = 1;
+    pub const BREATH: u8 = 2;
+    pub const SIBILANT: u8 = 4;
+    pub const POP: u8 = 8;
+    pub const GAP: u8 = 16;
+    pub const CLICK: u8 = 32;
+}
+
+/// The controls. A reduction of zero switches its part off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// Corner of the low cut in hertz, zero for none.
+    pub low_cut_hz: f64,
+    /// Most the noise is turned down by, in decibels.
+    pub noise_db: f64,
+    pub breath_db: f64,
+    /// Most the top of a sibilant is turned down by.
+    pub sibilance_db: f64,
+    /// Most the bottom of a pop is turned down by.
+    pub pop_db: f64,
+    /// How readily a spike is taken for a mouth click, 0 to 1; zero looks for none.
+    pub click: f64,
+    pub gap_db: f64,
+    /// Plays what is taken off instead of what is left.
+    pub delta: bool,
+    pub bypass: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            low_cut_hz: 0.0,
+            noise_db: 12.0,
+            breath_db: 12.0,
+            sibilance_db: 6.0,
+            pop_db: 12.0,
+            click: 0.5,
+            gap_db: 0.0,
+            delta: false,
+            bypass: false,
+        }
+    }
+}
+
+/// What happened over one step of 5 ms, for the display.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Column {
+    /// Highest sample before and after, as they leave.
+    pub input: f32,
+    pub output: f32,
+    pub kinds: u8,
+    /// Gain on the whole band (breaths and gaps), on the top (sibilants), on the bottom (pops)
+    /// and mean gain on the noise, in decibels, zero or less.
+    pub gain_db: f32,
+    pub sibilance_db: f32,
+    pub pop_db: f32,
+    pub noise_db: f32,
+    /// What the detector read: level in dBFS, how periodic (0 to 1), top against middle in dB.
+    pub level_db: f32,
+    pub voicing: f32,
+    pub tilt_db: f32,
+}
+
+/// Frames at 44.1 and 48 kHz; twice and four times that at higher rates.
+const FRAME: usize = 1024;
+const OVERLAP: usize = 4;
+/// How long the frames wait before leaving.
+const WAIT_SECONDS: f64 = 0.09;
+
+const FLOOR_DB: f64 = -140.0;
+/// Under this, in dBFS, nothing is coming in at all.
+const SILENCE_DB: f64 = -120.0;
+/// A frame counts as sound when it stands this far above the noise.
+const ABOVE_NOISE_DB: f64 = 4.0;
+/// Periodic enough to be a note, and little enough not to be.
+const VOICED: f64 = 0.5;
+const UNVOICED: f64 = 0.45;
+/// Pitches looked for.
+const PITCH_HZ: (f64, f64) = (70.0, 900.0);
+/// Band the periodicity is read in.
+const VOICING_BAND_HZ: (f64, f64) = (70.0, 3_000.0);
+
+/// Bands the frames are weighed in.
+const LEVEL_HZ: (f64, f64) = (80.0, 16_000.0);
+const BOTTOM_HZ: (f64, f64) = (20.0, 120.0);
+const MIDDLE_HZ: (f64, f64) = (200.0, 4_000.0);
+const TOP_HZ: (f64, f64) = (4_000.0, 14_000.0);
+
+/// A breath stands at least this far under the loud notes, and lasts at least this long.
+const BREATH_UNDER_VOICE_DB: f64 = 12.0;
+const BREATH_SECONDS: f64 = 0.07;
+/// Frames that may break a breath without ending it.
+const BREATH_HOLES: usize = 2;
+/// A sibilant has its top this far above its middle to count fully, and half of it not at all.
+const SIBILANT_TILT_DB: (f64, f64) = (-6.0, 4.0);
+/// The top of a sibilant is left alone under this level against the loud notes; above, it is
+/// brought back by this share of what it exceeds.
+const SIBILANT_UNDER_VOICE_DB: f64 = 24.0;
+const SIBILANT_SLOPE: f64 = 0.75;
+/// Where the sibilant gain sets in, from none to all.
+const SIBILANT_HZ: (f64, f64) = (3_000.0, 5_000.0);
+/// A pop has its bottom this far above its usual, and this close under its middle at least.
+const POP_ABOVE_USUAL_DB: f64 = 10.0;
+const POP_UNDER_MIDDLE_DB: f64 = 6.0;
+/// And it stands no further than this under the loud notes: lower, nobody hears it.
+const POP_UNDER_VOICE_DB: f64 = 35.0;
+/// The noise is never taken for more than this many times the least it was seen at.
+const NOISE_OVER_MINIMUM: f32 = 16.0;
+/// Where the pop gain acts, from all to none.
+const POP_HZ: (f64, f64) = (110.0, 260.0);
+/// A gap starts this long after the last note and ends this long before the next.
+const GAP_HOLD_SECONDS: f64 = 0.12;
+const GAP_AHEAD_SECONDS: f64 = 0.06;
+
+/// Level of the loud notes: how fast it comes down, in decibels per second.
+const VOICE_FALL_DB_PER_SECOND: f64 = 2.0;
+/// The quietest level heard: how fast it comes up.
+const QUIET_RISE_DB_PER_SECOND: f64 = 1.0;
+/// Periodic sound counts as a note only this far above the quietest level, so that a hum is
+/// learned as the noise it is.
+const NOTE_ABOVE_QUIET_DB: f64 = 10.0;
+
+/// The noise follower, with its constants for a frame every 8 ms as published.
+const PUBLISHED_STEP_SECONDS: f64 = 0.008;
+const SMOOTHING: f64 = 0.8;
+const PRESENCE_SMOOTHING: f64 = 0.2;
+const NOISE_SMOOTHING: f64 = 0.95;
+const PRESENCE_RATIO: f32 = 5.0;
+const MINIMUM_SECONDS: f64 = 1.5;
+/// Weight of the last frame in the decision-directed estimate.
+const DECISION_DIRECTED: f32 = 0.98;
+/// Frames the noise follower takes to settle before it trusts its minimum.
+const WARM_UP_FRAMES: usize = 12;
+
+/// Time constants of the gains, in seconds: (towards less, towards more).
+const BREATH_TIMES: (f64, f64) = (0.012, 0.03);
+const GAP_TIMES: (f64, f64) = (0.05, 0.008);
+const SIBILANT_RELEASE: f64 = 0.025;
+const POP_RELEASE: f64 = 0.04;
+
+#[derive(Clone, Copy, Default)]
+struct Features {
+    level_db: f64,
+    bottom_db: f64,
+    middle_db: f64,
+    top_db: f64,
+    noise_db: f64,
+    quiet_db: f64,
+    voice_db: f64,
+    voicing: f64,
+}
+
+impl Features {
+    fn sounds(&self) -> bool {
+        self.level_db > self.noise_db + ABOVE_NOISE_DB
+            && self.level_db > self.quiet_db + 6.0
+            && self.level_db > SILENCE_DB
+    }
+
+    fn voiced(&self) -> bool {
+        self.voicing >= VOICED && self.sounds()
+    }
+
+    fn tilt_db(&self) -> f64 {
+        self.top_db - self.middle_db
+    }
+
+    /// From 0 to 1, how much of a sibilant this is.
+    fn sibilant(&self) -> f64 {
+        if !self.sounds() {
+            return 0.0;
+        }
+        smooth_step((self.tilt_db() - SIBILANT_TILT_DB.0) / (SIBILANT_TILT_DB.1 - SIBILANT_TILT_DB.0))
+    }
+
+    fn vocal(&self) -> bool {
+        self.voiced() || self.sibilant() >= 0.5
+    }
+
+    /// Could be part of a breath: sound without pitch, not a sibilant, well under the voice.
+    fn breathy(&self) -> bool {
+        self.sounds()
+            && self.voicing < UNVOICED
+            && self.sibilant() < 0.5
+            && self.voice_db.is_finite()
+            && self.level_db < self.voice_db - BREATH_UNDER_VOICE_DB
+    }
+}
+
+fn smooth_step(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn db(power: f64) -> f64 {
+    if power > 1e-14 {
+        10.0 * power.log10()
+    } else {
+        FLOOR_DB
+    }
+}
+
+/// One-pole coefficient for a time constant, per frame.
+fn pole(seconds: f64, step_seconds: f64) -> f64 {
+    1.0 - (-step_seconds / seconds).exp()
+}
+
+/// Second-order high-pass.
+#[derive(Clone, Copy, Default)]
+struct LowCut {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 2],
+}
+
+impl LowCut {
+    fn set(&mut self, frequency: f64, sample_rate: f64) {
+        let w = TAU * frequency / sample_rate;
+        let alpha = w.sin() / std::f64::consts::SQRT_2;
+        let cos = w.cos();
+        let a0 = 1.0 + alpha;
+        self.b = [(1.0 + cos) / 2.0 / a0, -(1.0 + cos) / a0, (1.0 + cos) / 2.0 / a0];
+        self.a = [-2.0 * cos / a0, (1.0 - alpha) / a0];
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+struct Channel {
+    low_cut: LowCut,
+    declicker: Declicker,
+    /// The last frame of samples, oldest first.
+    frame: Vec<f32>,
+    /// One spectrum per waiting frame.
+    spectra: Vec<Vec<Complex<f32>>>,
+    /// Frames being added up on their way out.
+    sum: Vec<f32>,
+    /// The step that is leaving.
+    leaving: Vec<f32>,
+    /// The untouched signal, late by as much as the cleaned one.
+    dry: Vec<f32>,
+}
+
+pub struct Cleaner {
+    sample_rate: f64,
+    scale: usize,
+    size: usize,
+    step: usize,
+    bins: usize,
+    /// Frames a frame waits, and places to keep them in.
+    wait: usize,
+    slots: usize,
+    latency: usize,
+    channels: Vec<Channel>,
+    phase: usize,
+    dry_at: usize,
+    /// Frames seen so far.
+    count: u64,
+    window: Vec<f32>,
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    time: Vec<f32>,
+    spectrum: Vec<Complex<f32>>,
+    forward_scratch: Vec<Complex<f32>>,
+    inverse_scratch: Vec<Complex<f32>>,
+
+    /// Power of each waiting frame, all channels together, and what was read in it.
+    powers: Vec<Vec<f32>>,
+    features: Vec<Features>,
+    clicks: Vec<u32>,
+    late_clicks: [u32; 4],
+
+    // Periodicity.
+    mono: Vec<f32>,
+    long_window: Vec<f32>,
+    long_forward: Arc<dyn RealToComplex<f32>>,
+    long_inverse: Arc<dyn ComplexToReal<f32>>,
+    long_time: Vec<f32>,
+    long_spectrum: Vec<Complex<f32>>,
+    long_scratch: Vec<Complex<f32>>,
+    long_inverse_scratch: Vec<Complex<f32>>,
+    /// What the window alone does to the correlation at each lag.
+    window_correlation: Vec<f32>,
+    lags: (usize, usize),
+    voicing_bins: (usize, usize),
+
+    // Noise.
+    smoothed: Vec<f32>,
+    minimum: Vec<f32>,
+    candidate: Vec<f32>,
+    presence: Vec<f32>,
+    noise: Vec<f32>,
+    since_minimum: usize,
+    minimum_frames: usize,
+    learned: bool,
+    warm_up: usize,
+    prior: Vec<f32>,
+    gains: Vec<f32>,
+    smoothing: f32,
+    presence_smoothing: f32,
+    noise_smoothing: f32,
+
+    // Bands, as ranges of bins.
+    level_bins: (usize, usize),
+    bottom_bins: (usize, usize),
+    middle_bins: (usize, usize),
+    top_bins: (usize, usize),
+    sibilant_weight: Vec<f32>,
+    pop_weight: Vec<f32>,
+
+    // What is followed from frame to frame.
+    voice_db: f64,
+    quiet_db: f64,
+    usual_bottom_db: f64,
+    breath_run: usize,
+    breath_holes: usize,
+    since_vocal: usize,
+    breath_gain_db: f64,
+    gap_gain_db: f64,
+    sibilant_gain_db: f64,
+    pop_gain_db: f64,
+    /// Marks of the last frames, for the step that is leaving.
+    marks: [Column; 3],
+    low_cut_hz: f64,
+}
+
+impl Cleaner {
+    pub fn new(sample_rate: f64, channels: usize) -> Self {
+        let scale = if sample_rate < 64_000.0 {
+            1
+        } else if sample_rate < 128_000.0 {
+            2
+        } else {
+            4
+        };
+        let size = FRAME * scale;
+        let step = size / OVERLAP;
+        let bins = size / 2 + 1;
+        let step_seconds = step as f64 / sample_rate;
+        // At the odd rates a host may try, a frame still waits for the ones that describe it.
+        let wait = ((WAIT_SECONDS / step_seconds).ceil() as usize).max(OVERLAP + 2);
+        let slots = wait + 1;
+        let latency = Declicker::latency(scale) + size + wait * step;
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        let forward = planner.plan_fft_forward(size);
+        let inverse = planner.plan_fft_inverse(size);
+        let long_forward = planner.plan_fft_forward(2 * size);
+        let long_inverse = planner.plan_fft_inverse(2 * size);
+
+        let window: Vec<f32> = (0..size)
+            .map(|n| ((0.5 - 0.5 * (TAU * n as f64 / size as f64).cos()).sqrt()) as f32)
+            .collect();
+        let long_window: Vec<f32> = (0..2 * size)
+            .map(|n| (0.5 - 0.5 * (TAU * n as f64 / (2 * size) as f64).cos()) as f32)
+            .collect();
+        let lags = (
+            ((sample_rate / PITCH_HZ.1).floor() as usize).clamp(1, size - 1),
+            ((sample_rate / PITCH_HZ.0).ceil() as usize).min(size - 1),
+        );
+        let energy: f64 = long_window.iter().map(|w| (*w as f64) * (*w as f64)).sum();
+        let window_correlation = (0..=lags.1)
+            .map(|lag| {
+                let sum: f64 = long_window[lag..]
+                    .iter()
+                    .zip(&long_window)
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum();
+                (sum / energy) as f32
+            })
+            .collect();
+
+        let bin = |hz: f64, size: usize| ((hz * size as f64 / sample_rate).round() as usize).min(size / 2);
+        let range = |band: (f64, f64)| {
+            let from = bin(band.0, size).clamp(1, size / 2 - 1);
+            (from, bin(band.1, size).max(from + 1))
+        };
+        let hz = |k: usize| k as f64 * sample_rate / size as f64;
+        let adjust = |published: f64| published.powf(step_seconds / PUBLISHED_STEP_SECONDS) as f32;
+
+        Self {
+            sample_rate,
+            scale,
+            size,
+            step,
+            bins,
+            wait,
+            slots,
+            latency,
+            channels: (0..channels)
+                .map(|_| Channel {
+                    low_cut: LowCut::default(),
+                    declicker: Declicker::new(sample_rate, scale),
+                    frame: vec![0.0; size],
+                    spectra: vec![vec![Complex::default(); bins]; slots],
+                    sum: vec![0.0; size],
+                    leaving: vec![0.0; step],
+                    dry: vec![0.0; latency],
+                })
+                .collect(),
+            phase: 0,
+            dry_at: 0,
+            count: 0,
+            window,
+            time: vec![0.0; size],
+            spectrum: vec![Complex::default(); bins],
+            forward_scratch: forward.make_scratch_vec(),
+            inverse_scratch: inverse.make_scratch_vec(),
+            forward,
+            inverse,
+            powers: vec![vec![0.0; bins]; slots],
+            features: vec![Features::default(); slots],
+            clicks: vec![0; slots],
+            late_clicks: [0; 4],
+            mono: vec![0.0; 2 * size],
+            long_window,
+            long_time: vec![0.0; 2 * size],
+            long_spectrum: vec![Complex::default(); size + 1],
+            long_scratch: long_forward.make_scratch_vec(),
+            long_inverse_scratch: long_inverse.make_scratch_vec(),
+            long_forward,
+            long_inverse,
+            window_correlation,
+            lags,
+            voicing_bins: (
+                bin(VOICING_BAND_HZ.0, 2 * size).max(1),
+                bin(VOICING_BAND_HZ.1, 2 * size),
+            ),
+            smoothed: vec![0.0; bins],
+            minimum: vec![0.0; bins],
+            candidate: vec![0.0; bins],
+            presence: vec![0.0; bins],
+            noise: vec![0.0; bins],
+            since_minimum: 0,
+            minimum_frames: (MINIMUM_SECONDS / step_seconds).round() as usize,
+            learned: false,
+            warm_up: 0,
+            prior: vec![0.0; bins],
+            gains: vec![1.0; bins],
+            smoothing: adjust(SMOOTHING),
+            presence_smoothing: adjust(PRESENCE_SMOOTHING),
+            noise_smoothing: adjust(NOISE_SMOOTHING),
+            level_bins: range(LEVEL_HZ),
+            bottom_bins: range(BOTTOM_HZ),
+            middle_bins: range(MIDDLE_HZ),
+            top_bins: range(TOP_HZ),
+            sibilant_weight: (0..bins)
+                .map(|k| smooth_step((hz(k) - SIBILANT_HZ.0) / (SIBILANT_HZ.1 - SIBILANT_HZ.0)) as f32)
+                .collect(),
+            pop_weight: (0..bins)
+                .map(|k| 1.0 - smooth_step((hz(k) - POP_HZ.0) / (POP_HZ.1 - POP_HZ.0)) as f32)
+                .collect(),
+            voice_db: f64::NAN,
+            quiet_db: f64::NAN,
+            usual_bottom_db: FLOOR_DB,
+            breath_run: 0,
+            breath_holes: 0,
+            since_vocal: usize::MAX / 2,
+            breath_gain_db: 0.0,
+            gap_gain_db: 0.0,
+            sibilant_gain_db: 0.0,
+            pop_gain_db: 0.0,
+            marks: [Column::default(); 3],
+            low_cut_hz: 0.0,
+        }
+    }
+
+    /// Samples the output is late by, whatever the settings.
+    pub fn latency(&self) -> usize {
+        self.latency
+    }
+
+    /// Seconds between two columns of the display.
+    pub fn step_seconds(&self) -> f64 {
+        self.step as f64 / self.sample_rate
+    }
+
+    /// Forgets everything heard, without giving any memory back: this may be asked for while
+    /// the sound runs.
+    pub fn reset(&mut self) {
+        for channel in &mut self.channels {
+            channel.low_cut.z = [0.0; 2];
+            channel.declicker.reset();
+            channel.frame.fill(0.0);
+            for spectrum in &mut channel.spectra {
+                spectrum.fill(Complex::default());
+            }
+            channel.sum.fill(0.0);
+            channel.leaving.fill(0.0);
+            channel.dry.fill(0.0);
+        }
+        self.phase = 0;
+        self.dry_at = 0;
+        self.count = 0;
+        for power in &mut self.powers {
+            power.fill(0.0);
+        }
+        self.features.fill(Features::default());
+        self.clicks.fill(0);
+        self.late_clicks = [0; 4];
+        self.mono.fill(0.0);
+        for values in [
+            &mut self.smoothed,
+            &mut self.minimum,
+            &mut self.candidate,
+            &mut self.presence,
+            &mut self.noise,
+            &mut self.prior,
+        ] {
+            values.fill(0.0);
+        }
+        self.since_minimum = 0;
+        self.learned = false;
+        self.warm_up = 0;
+        self.voice_db = f64::NAN;
+        self.quiet_db = f64::NAN;
+        self.usual_bottom_db = FLOOR_DB;
+        self.breath_run = 0;
+        self.breath_holes = 0;
+        self.since_vocal = usize::MAX / 2;
+        self.breath_gain_db = 0.0;
+        self.gap_gain_db = 0.0;
+        self.sibilant_gain_db = 0.0;
+        self.pop_gain_db = 0.0;
+        self.marks = [Column::default(); 3];
+    }
+
+    /// Cleans the buffers in place. `column` is called once per step with what was done.
+    pub fn process(&mut self, settings: &Settings, buffers: &mut [&mut [f32]], mut column: impl FnMut(Column)) {
+        let count = buffers.first().map_or(0, |b| b.len());
+        if settings.low_cut_hz != self.low_cut_hz {
+            self.low_cut_hz = settings.low_cut_hz;
+            for channel in &mut self.channels {
+                if settings.low_cut_hz > 0.0 {
+                    channel
+                        .low_cut
+                        .set(settings.low_cut_hz.min(0.45 * self.sample_rate), self.sample_rate);
+                } else {
+                    channel.low_cut = LowCut::default();
+                }
+            }
+        }
+        // From hardly any spike missed to only the plainest.
+        let factor = (settings.click > 0.0 && !settings.bypass).then(|| 6.0 - 4.5 * settings.click.clamp(0.0, 1.0));
+        let share = 1.0 / self.channels.len() as f32;
+        for n in 0..count {
+            let place = self.size - self.step + self.phase;
+            let mut mono = 0.0;
+            for (channel, buffer) in self.channels.iter_mut().zip(buffers.iter_mut()) {
+                let x = buffer[n];
+                let x = if x.is_finite() { x } else { 0.0 };
+                let dry = std::mem::replace(&mut channel.dry[self.dry_at], x);
+                let cut = if self.low_cut_hz > 0.0 {
+                    channel.low_cut.process(x as f64)
+                } else {
+                    x as f64
+                };
+                let clean = channel.declicker.process(cut, factor) as f32;
+                channel.frame[place] = clean;
+                mono += clean * share;
+                let wet = channel.leaving[self.phase];
+                buffer[n] = if settings.bypass {
+                    dry
+                } else if settings.delta {
+                    dry - wet
+                } else {
+                    wet
+                };
+            }
+            self.mono[2 * self.size - self.step + self.phase] = mono;
+            self.dry_at = (self.dry_at + 1) % self.latency;
+            self.phase += 1;
+            if self.phase == self.step {
+                self.phase = 0;
+                column(self.frame(settings));
+            }
+        }
+    }
+
+    /// A step of samples has come in: one more frame in, one out.
+    fn frame(&mut self, settings: &Settings) -> Column {
+        let newest = self.count;
+        let slot = (newest % self.slots as u64) as usize;
+
+        // The new frame, in each channel and all together.
+        self.powers[slot].fill(0.0);
+        let share = 1.0 / self.channels.len() as f32;
+        let mut clicks = 0;
+        for channel in &mut self.channels {
+            for ((t, x), w) in self.time.iter_mut().zip(&channel.frame).zip(&self.window) {
+                *t = x * w;
+            }
+            let _ = self.forward.process_with_scratch(
+                &mut self.time,
+                &mut channel.spectra[slot],
+                &mut self.forward_scratch,
+            );
+            for (p, x) in self.powers[slot].iter_mut().zip(&channel.spectra[slot]) {
+                *p += x.norm_sqr() * share;
+            }
+            channel.frame.copy_within(self.step.., 0);
+            clicks += channel.declicker.take_clicks();
+        }
+        // A click drawn again now is in the samples of the next two steps, which the display
+        // shows with the frames of two and three steps from now.
+        self.late_clicks = [clicks, self.late_clicks[0], self.late_clicks[1], self.late_clicks[2]];
+        self.clicks[slot] = self.late_clicks[2] + self.late_clicks[3];
+
+        // The periodicity is read over two frames, whose middle is the middle of the frame of two
+        // steps ago: that one can now be described.
+        if newest >= 2 {
+            let voicing = self.voicing();
+            self.describe(newest - 2, voicing);
+        }
+        self.mono.copy_within(self.step.., 0);
+
+        // The frame that has waited long enough leaves.
+        let mut mark = Column::default();
+        if newest >= self.wait as u64 {
+            mark = self.release(newest - self.wait as u64, newest - 2, settings);
+        } else {
+            for channel in &mut self.channels {
+                channel.leaving.fill(0.0);
+            }
+        }
+        self.count += 1;
+
+        // The step that leaves is the first quarter of that frame, where the frame of two steps
+        // before has its middle.
+        self.marks = [self.marks[1], self.marks[2], mark];
+        let mut column = self.marks[0];
+        for channel in &self.channels {
+            for k in 0..self.step {
+                let dry = channel.dry[(self.dry_at + k) % self.latency];
+                column.input = column.input.max(dry.abs());
+                column.output = column.output.max(channel.leaving[k].abs());
+            }
+        }
+        if settings.bypass {
+            column.output = column.input;
+        }
+        column
+    }
+
+    /// How periodic the last two frames of signal are, from 0 to 1.
+    fn voicing(&mut self) -> f64 {
+        for ((t, x), w) in self.long_time.iter_mut().zip(&self.mono).zip(&self.long_window) {
+            *t = x * w;
+        }
+        let _ = self.long_forward.process_with_scratch(
+            &mut self.long_time,
+            &mut self.long_spectrum,
+            &mut self.long_scratch,
+        );
+        for (k, x) in self.long_spectrum.iter_mut().enumerate() {
+            *x = if k >= self.voicing_bins.0 && k <= self.voicing_bins.1 {
+                Complex::new(x.norm_sqr(), 0.0)
+            } else {
+                Complex::default()
+            };
+        }
+        let _ = self.long_inverse.process_with_scratch(
+            &mut self.long_spectrum,
+            &mut self.long_time,
+            &mut self.long_inverse_scratch,
+        );
+        let zero = self.long_time[0];
+        if zero <= 1e-9 {
+            return 0.0;
+        }
+        let mut best = 0.0f32;
+        for lag in self.lags.0..=self.lags.1 {
+            best = best.max(self.long_time[lag] / self.window_correlation[lag]);
+        }
+        (best / zero).clamp(0.0, 1.0) as f64
+    }
+
+    /// Reads frame `index`, and lets the noise follower learn from it.
+    fn describe(&mut self, index: u64, voicing: f64) {
+        let slot = (index % self.slots as u64) as usize;
+        let power = &self.powers[slot];
+        // Power of a sine at full scale in one band, with this window.
+        let full_scale = (self.size as f64 / 2.0) * (self.size as f64 / 2.0) / 4.0;
+        let band = |range: (usize, usize)| {
+            let sum: f64 = power[range.0..range.1].iter().map(|p| *p as f64).sum();
+            db(sum / full_scale / 2.0)
+        };
+        let level_db = band(self.level_bins);
+        let (bottom_db, middle_db, top_db) = (band(self.bottom_bins), band(self.middle_bins), band(self.top_bins));
+        let step_seconds = self.step as f64 / self.sample_rate;
+
+        // The quietest level heard lately: a steady hum sits on it, a note stands well above.
+        // The silence of a stopped transport, or of the first frames, is not a level heard.
+        let heard = level_db > SILENCE_DB && index >= OVERLAP as u64;
+        if heard {
+            if self.quiet_db.is_nan() || level_db < self.quiet_db {
+                self.quiet_db = level_db;
+            } else {
+                self.quiet_db += QUIET_RISE_DB_PER_SECOND * step_seconds;
+            }
+        }
+        let note = voicing >= VOICED && level_db > self.quiet_db + NOTE_ABOVE_QUIET_DB;
+
+        // Nothing is learned from a note, nor from that silence, which the noise would then
+        // not be allowed to exceed for seconds.
+        if !note && heard {
+            self.learn(slot);
+        }
+        let noise: f64 = self.noise[self.level_bins.0..self.level_bins.1]
+            .iter()
+            .map(|p| *p as f64)
+            .sum();
+        let noise_db = if self.learned {
+            db(noise / full_scale / 2.0)
+        } else {
+            FLOOR_DB
+        };
+
+        let mut features = Features {
+            level_db,
+            bottom_db,
+            middle_db,
+            top_db,
+            noise_db,
+            quiet_db: self.quiet_db,
+            voice_db: self.voice_db,
+            voicing,
+        };
+        // The level of the loud notes: up at once, down slowly.
+        if features.voiced() {
+            if self.voice_db.is_nan() || level_db > self.voice_db {
+                self.voice_db = if self.voice_db.is_nan() {
+                    level_db
+                } else {
+                    self.voice_db + 0.3 * (level_db - self.voice_db)
+                };
+            } else {
+                self.voice_db -= VOICE_FALL_DB_PER_SECOND * step_seconds;
+            }
+        }
+        features.voice_db = self.voice_db;
+        self.features[slot] = features;
+    }
+
+    /// One frame without a note goes into the estimate of the noise.
+    fn learn(&mut self, slot: usize) {
+        let power = &self.powers[slot];
+        let last = self.bins - 1;
+        if !self.learned {
+            self.learned = true;
+            self.smoothed.copy_from_slice(power);
+            self.noise.copy_from_slice(power);
+        }
+        // The first frames only settle the average: a minimum taken from one raw frame would
+        // sit far too low for seconds.
+        let settling = self.warm_up < WARM_UP_FRAMES;
+        if settling {
+            self.warm_up += 1;
+        }
+        self.since_minimum += 1;
+        let turn = self.since_minimum >= self.minimum_frames;
+        if turn {
+            self.since_minimum = 0;
+        }
+        for k in 0..self.bins {
+            let across = 0.25 * power[k.saturating_sub(1)] + 0.5 * power[k] + 0.25 * power[(k + 1).min(last)];
+            let smoothed = self.smoothing * self.smoothed[k] + (1.0 - self.smoothing) * across;
+            self.smoothed[k] = smoothed;
+            if settling {
+                self.minimum[k] = smoothed;
+                self.candidate[k] = smoothed;
+            } else if turn {
+                self.minimum[k] = self.candidate[k].min(smoothed);
+                self.candidate[k] = smoothed;
+            } else {
+                self.minimum[k] = self.minimum[k].min(smoothed);
+                self.candidate[k] = self.candidate[k].min(smoothed);
+            }
+            let present = if smoothed > PRESENCE_RATIO * self.minimum[k] {
+                1.0
+            } else {
+                0.0
+            };
+            let presence = self.presence_smoothing * self.presence[k] + (1.0 - self.presence_smoothing) * present;
+            self.presence[k] = presence;
+            let hold = self.noise_smoothing + (1.0 - self.noise_smoothing) * presence;
+            self.noise[k] = (hold * self.noise[k] + (1.0 - hold) * power[k]).min(NOISE_OVER_MINIMUM * self.minimum[k]);
+        }
+    }
+
+    /// Frame `index` leaves, knowing the frames up to `known`.
+    fn release(&mut self, index: u64, known: u64, settings: &Settings) -> Column {
+        let slots = self.slots as u64;
+        let slot = (index % slots) as usize;
+        let step_seconds = self.step as f64 / self.sample_rate;
+        let at = |i: u64| self.features[(i % slots) as usize];
+        let this = at(index);
+
+        // A breath is a breathy stretch that lasts: what is behind is counted, what is ahead is
+        // looked at.
+        let mut ahead = 0;
+        let mut holes = 0;
+        for i in index + 1..=known {
+            if at(i).breathy() {
+                ahead = (i - index) as usize;
+                holes = 0;
+            } else {
+                holes += 1;
+                if holes > BREATH_HOLES {
+                    break;
+                }
+            }
+        }
+        let breathy = this.breathy();
+        if breathy {
+            self.breath_run += 1;
+            self.breath_holes = 0;
+        } else if self.breath_run > 0 {
+            self.breath_holes += 1;
+            if self.breath_holes > BREATH_HOLES {
+                self.breath_run = 0;
+            }
+        }
+        let long_enough = (BREATH_SECONDS / step_seconds).round() as usize;
+        let breath =
+            self.breath_run > 0 && self.breath_run + self.breath_holes + ahead >= long_enough && (breathy || ahead > 0);
+
+        // A gap: no note for a while, none about to come, and not a breath.
+        if this.vocal() {
+            self.since_vocal = 0;
+        } else {
+            self.since_vocal = self.since_vocal.saturating_add(1);
+        }
+        let look = (GAP_AHEAD_SECONDS / step_seconds).round() as u64;
+        let coming = (index + 1..=known.min(index + look)).any(|i| at(i).vocal());
+        let gap = !breath && !coming && self.since_vocal as f64 * step_seconds > GAP_HOLD_SECONDS;
+
+        // A pop: the bottom jumps above its usual and outweighs what is above it.
+        let pop_excess = (this.bottom_db
+            - (this.middle_db - POP_UNDER_MIDDLE_DB).max(self.usual_bottom_db + POP_ABOVE_USUAL_DB))
+        .min(this.bottom_db - this.noise_db - 15.0);
+        let pop = pop_excess > 0.0 && this.voice_db.is_finite() && this.bottom_db > this.voice_db - POP_UNDER_VOICE_DB;
+        if self.usual_bottom_db <= FLOOR_DB {
+            self.usual_bottom_db = this.bottom_db;
+        }
+        let usual = if this.bottom_db > self.usual_bottom_db {
+            0.3
+        } else {
+            0.05
+        };
+        self.usual_bottom_db += pole(usual, step_seconds) * (this.bottom_db.max(FLOOR_DB) - self.usual_bottom_db);
+
+        let sibilant = this.sibilant();
+        let sibilant_excess = if this.voice_db.is_finite() {
+            (this.top_db - (this.voice_db - SIBILANT_UNDER_VOICE_DB)).max(0.0) * SIBILANT_SLOPE * sibilant
+        } else {
+            0.0
+        };
+
+        // The gains, in decibels, each with its own way of moving.
+        let follow = |state: &mut f64, target: f64, down: f64, up: f64| {
+            let seconds = if target < *state { down } else { up };
+            *state += pole(seconds, step_seconds) * (target - *state);
+        };
+        let on = !settings.bypass;
+        follow(
+            &mut self.breath_gain_db,
+            if breath && on { -settings.breath_db } else { 0.0 },
+            BREATH_TIMES.0,
+            BREATH_TIMES.1,
+        );
+        follow(
+            &mut self.gap_gain_db,
+            if gap && on { -settings.gap_db } else { 0.0 },
+            GAP_TIMES.0,
+            GAP_TIMES.1,
+        );
+        let sibilant_target = if on {
+            -sibilant_excess.min(settings.sibilance_db)
+        } else {
+            0.0
+        };
+        if sibilant_target < self.sibilant_gain_db {
+            self.sibilant_gain_db = sibilant_target;
+        } else {
+            follow(
+                &mut self.sibilant_gain_db,
+                sibilant_target,
+                SIBILANT_RELEASE,
+                SIBILANT_RELEASE,
+            );
+        }
+        let pop_target = if pop && on {
+            -pop_excess.min(settings.pop_db)
+        } else {
+            0.0
+        };
+        if pop_target < self.pop_gain_db {
+            self.pop_gain_db = pop_target;
+        } else {
+            follow(&mut self.pop_gain_db, pop_target, POP_RELEASE, POP_RELEASE);
+        }
+
+        // The noise: each band by what the noise weighs in it.
+        let floor = 10f32.powf(-(settings.noise_db as f32) / 20.0);
+        let denoise = on && settings.noise_db > 0.0 && self.learned;
+        let mut taken = 0.0f64;
+        let mut weight = 0.0f64;
+        for k in 0..self.bins {
+            let gain = if denoise && self.noise[k] > 1e-20 {
+                let after = self.powers[slot][k] / self.noise[k];
+                let before = DECISION_DIRECTED * self.prior[k] + (1.0 - DECISION_DIRECTED) * (after - 1.0).max(0.0);
+                let gain = (before / (1.0 + before)).max(floor);
+                self.prior[k] = gain * gain * after;
+                gain
+            } else {
+                self.prior[k] = 0.0;
+                1.0
+            };
+            if k >= self.level_bins.0 && k < self.level_bins.1 {
+                taken += (gain * gain * self.powers[slot][k]) as f64;
+                weight += self.powers[slot][k] as f64;
+            }
+            self.gains[k] = gain;
+        }
+        let noise_gain_db = if weight > 0.0 {
+            db(taken / weight).max(-99.0)
+        } else {
+            0.0
+        };
+
+        let whole = self.breath_gain_db + self.gap_gain_db;
+        for k in 0..self.bins {
+            let extra = whole
+                + self.sibilant_weight[k] as f64 * self.sibilant_gain_db
+                + self.pop_weight[k] as f64 * self.pop_gain_db;
+            if extra < -0.01 {
+                self.gains[k] *= 10f32.powf(extra as f32 / 20.0);
+            }
+        }
+
+        // Back to samples, added to the frames that overlap this one.
+        let scale = 1.0 / (2.0 * self.size as f32);
+        for channel in &mut self.channels {
+            for ((s, x), g) in self.spectrum.iter_mut().zip(&channel.spectra[slot]).zip(&self.gains) {
+                *s = x * g;
+            }
+            // The inverse wants a real first and last bin.
+            self.spectrum[0].im = 0.0;
+            self.spectrum[self.bins - 1].im = 0.0;
+            let _ = self
+                .inverse
+                .process_with_scratch(&mut self.spectrum, &mut self.time, &mut self.inverse_scratch);
+            for ((s, t), w) in channel.sum.iter_mut().zip(&self.time).zip(&self.window) {
+                *s += t * w * scale;
+            }
+            channel.leaving.copy_from_slice(&channel.sum[..self.step]);
+            channel.sum.copy_within(self.step.., 0);
+            let tail = self.size - self.step;
+            channel.sum[tail..].fill(0.0);
+        }
+
+        let mut kinds = 0;
+        if this.voiced() {
+            kinds |= kind::VOICE;
+        }
+        if breath {
+            kinds |= kind::BREATH;
+        }
+        if sibilant_excess > 0.5 {
+            kinds |= kind::SIBILANT;
+        }
+        if pop {
+            kinds |= kind::POP;
+        }
+        if gap {
+            kinds |= kind::GAP;
+        }
+        if self.clicks[slot] > 0 {
+            kinds |= kind::CLICK;
+        }
+        Column {
+            input: 0.0,
+            output: 0.0,
+            kinds,
+            gain_db: whole as f32,
+            sibilance_db: self.sibilant_gain_db as f32,
+            pop_db: self.pop_gain_db as f32,
+            noise_db: noise_gain_db as f32,
+            level_db: this.level_db as f32,
+            voicing: this.voicing as f32,
+            tilt_db: this.tilt_db() as f32,
+        }
+    }
+
+    /// 1 up to 48 kHz, 2 up to 96 kHz, 4 beyond.
+    pub fn scale(&self) -> usize {
+        self.scale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::declick::tests::vowel;
+
+    const RATE: f64 = 48_000.0;
+
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as f64 / (1u32 << 24) as f64 - 0.5
+        }
+
+        /// White noise of the given level in dBFS (root mean square).
+        fn white(&mut self, seconds: f64, level_db: f64) -> Vec<f64> {
+            let amplitude = 10f64.powf(level_db / 20.0) * 12f64.sqrt();
+            (0..(seconds * RATE) as usize)
+                .map(|_| amplitude * self.next())
+                .collect()
+        }
+
+        /// Noise between two frequencies, faded in and out over 15 ms.
+        fn band(&mut self, seconds: f64, level_db: f64, low: f64, high: f64) -> Vec<f64> {
+            let mut signal = self.white(seconds, 0.0);
+            for (frequency, high_pass) in [(low, true), (low, true), (high, false), (high, false)] {
+                let w = TAU * frequency / RATE;
+                let (alpha, cos) = (w.sin() / std::f64::consts::SQRT_2, w.cos());
+                let a0 = 1.0 + alpha;
+                let b = if high_pass {
+                    [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0]
+                } else {
+                    [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0]
+                };
+                let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+                for s in signal.iter_mut() {
+                    let y = (b[0] * *s + b[1] * x1 + b[2] * x2 + 2.0 * cos * y1 - (1.0 - alpha) * y2) / a0;
+                    (x2, x1, y2, y1) = (x1, *s, y1, y);
+                    *s = y;
+                }
+            }
+            let level = rms_db(&signal);
+            let gain = 10f64.powf((level_db - level) / 20.0);
+            let fade = (0.015 * RATE) as usize;
+            let count = signal.len();
+            signal
+                .iter()
+                .enumerate()
+                .map(|(n, s)| s * gain * (n.min(count - 1 - n) as f64 / fade as f64).min(1.0))
+                .collect()
+        }
+    }
+
+    fn rms_db(signal: &[f64]) -> f64 {
+        db(signal.iter().map(|s| s * s).sum::<f64>() / signal.len().max(1) as f64)
+    }
+
+    fn silence(seconds: f64) -> Vec<f64> {
+        vec![0.0; (seconds * RATE) as usize]
+    }
+
+    fn add(signal: &mut [f64], other: &[f64]) {
+        for (s, o) in signal.iter_mut().zip(other) {
+            *s += o;
+        }
+    }
+
+    /// The signal through the cleaner, the delay taken off, and the columns.
+    fn clean_with(signal: &[f64], settings: &Settings, block: usize) -> (Vec<f64>, Vec<Column>) {
+        let mut cleaner = Cleaner::new(RATE, 1);
+        let latency = cleaner.latency();
+        let mut buffer: Vec<f32> = signal
+            .iter()
+            .map(|s| *s as f32)
+            .chain(std::iter::repeat_n(0.0, latency))
+            .collect();
+        let mut columns = Vec::new();
+        for chunk in buffer.chunks_mut(block) {
+            cleaner.process(settings, &mut [chunk], |column| columns.push(column));
+        }
+        let late = (latency as f64 / RATE / cleaner.step_seconds()).round() as usize;
+        (
+            buffer[latency..].iter().map(|s| *s as f64).collect(),
+            columns.split_off(late),
+        )
+    }
+
+    fn clean(signal: &[f64], settings: &Settings) -> (Vec<f64>, Vec<Column>) {
+        clean_with(signal, settings, 512)
+    }
+
+    fn off() -> Settings {
+        Settings {
+            low_cut_hz: 0.0,
+            noise_db: 0.0,
+            breath_db: 0.0,
+            sibilance_db: 0.0,
+            pop_db: 0.0,
+            click: 0.0,
+            gap_db: 0.0,
+            delta: false,
+            bypass: false,
+        }
+    }
+
+    fn range(seconds: (f64, f64)) -> std::ops::Range<usize> {
+        (seconds.0 * RATE) as usize..(seconds.1 * RATE) as usize
+    }
+
+    fn kinds(columns: &[Column], seconds: (f64, f64), bit: u8) -> f64 {
+        let step = 256.0 / RATE;
+        let picked = &columns[(seconds.0 / step) as usize..((seconds.1 / step) as usize).min(columns.len())];
+        picked.iter().filter(|c| c.kinds & bit != 0).count() as f64 / picked.len() as f64
+    }
+
+    /// Two sung phrases with a second of room around them.
+    fn phrases() -> Vec<f64> {
+        let mut signal = silence(1.0);
+        signal.extend(vowel(1.5, 180.0));
+        signal.extend(silence(1.0));
+        signal.extend(vowel(1.5, 220.0));
+        signal.extend(silence(1.0));
+        signal
+    }
+
+    #[test]
+    fn with_everything_off_it_only_delays() {
+        let signal = phrases();
+        let (out, _) = clean(&signal, &off());
+        let error: Vec<f64> = out.iter().zip(&signal).map(|(a, b)| a - b).collect();
+        assert!(rms_db(&error) < rms_db(&signal) - 90.0, "{}", rms_db(&error));
+        let (bypassed, _) = clean(
+            &signal,
+            &Settings {
+                bypass: true,
+                ..Settings::default()
+            },
+        );
+        assert!(bypassed.iter().zip(&signal).all(|(a, b)| (a - b).abs() < 1e-7));
+    }
+
+    #[test]
+    fn a_clean_voice_goes_through_the_default_settings_untouched() {
+        let signal = phrases();
+        let (out, columns) = clean(&signal, &Settings::default());
+        for phrase in [(1.1, 2.4), (3.6, 4.9)] {
+            let change = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
+            println!(
+                "voice: {change:.3} dB, voiced {:.2}",
+                kinds(&columns, phrase, kind::VOICE)
+            );
+            assert!(change.abs() < 0.1, "{change}");
+            assert!(kinds(&columns, phrase, kind::VOICE) > 0.95);
+            assert!(
+                kinds(
+                    &columns,
+                    phrase,
+                    kind::BREATH | kind::SIBILANT | kind::POP | kind::CLICK
+                ) == 0.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_noise_between_the_phrases_goes_down_and_the_voice_stays() {
+        for (name, noise) in [
+            ("hiss", Noise(7).white(6.0, -55.0)),
+            (
+                "hum",
+                (0..(6.0 * RATE) as usize)
+                    .map(|n| {
+                        (1..8)
+                            .map(|h| 0.002 / h as f64 * (TAU * 100.0 * h as f64 * n as f64 / RATE).sin())
+                            .sum()
+                    })
+                    .collect(),
+            ),
+        ] {
+            let voice = phrases();
+            let mut signal = voice.clone();
+            add(&mut signal, &noise);
+            let (out, _) = clean(
+                &signal,
+                &Settings {
+                    noise_db: 12.0,
+                    ..off()
+                },
+            );
+            let gap = (2.9, 3.4);
+            let taken = rms_db(&out[range(gap)]) - rms_db(&signal[range(gap)]);
+            let phrase = (3.6, 4.9);
+            let kept = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
+            // What is left of the noise under the voice: the output less the voice alone.
+            let left: Vec<f64> = out[range(phrase)]
+                .iter()
+                .zip(&voice[range(phrase)])
+                .map(|(a, b)| a - b)
+                .collect();
+            let under = rms_db(&left) - rms_db(&noise[range(phrase)]);
+            println!("{name}: {taken:.1} dB in the gap, voice {kept:.2} dB, noise under the voice {under:.1} dB");
+            assert!((-12.5..-10.0).contains(&taken), "{name}: {taken}");
+            assert!(kept.abs() < 0.3, "{name}: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_breath_is_turned_down_and_a_consonant_is_not() {
+        let mut noise = Noise(3);
+        let mut signal = phrases();
+        add(&mut signal, &noise.white(6.0, -80.0));
+        // A breath of 300 ms before the second phrase, 30 dB under the voice; a burst of 40 ms
+        // right against the first.
+        let breath = noise.band(0.3, -45.0, 500.0, 3_000.0);
+        add(&mut signal[range((3.1, 3.4))], &breath);
+        let burst = noise.band(0.04, -35.0, 500.0, 3_000.0);
+        add(&mut signal[range((0.96, 1.0))], &burst);
+        let (out, columns) = clean(
+            &signal,
+            &Settings {
+                breath_db: 12.0,
+                ..off()
+            },
+        );
+        let taken = rms_db(&out[range((3.15, 3.35))]) - rms_db(&signal[range((3.15, 3.35))]);
+        let kept = rms_db(&out[range((0.96, 1.0))]) - rms_db(&signal[range((0.96, 1.0))]);
+        println!(
+            "breath {taken:.1} dB, burst {kept:.2} dB, marked {:.2}",
+            kinds(&columns, (3.12, 3.38), kind::BREATH)
+        );
+        assert!((-12.5..-10.5).contains(&taken), "{taken}");
+        assert!(kept.abs() < 0.2, "{kept}");
+        assert!(kinds(&columns, (3.12, 3.38), kind::BREATH) > 0.9);
+        assert_eq!(kinds(&columns, (0.0, 3.0), kind::BREATH), 0.0);
+        // The phrase that follows starts whole.
+        let start = (3.5, 3.56);
+        assert!((rms_db(&out[range(start)]) - rms_db(&signal[range(start)])).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_top_of_a_sibilant_is_turned_down_and_nothing_else() {
+        let mut noise = Noise(5);
+        let mut signal = phrases();
+        // An "s" of 120 ms in the middle of the second phrase, 12 dB under the voice.
+        let s = noise.band(0.12, rms_db(&signal[range((3.6, 4.9))]) - 12.0, 5_000.0, 11_000.0);
+        let place = (4.2, 4.32);
+        for x in &mut signal[range(place)] {
+            *x *= 0.05;
+        }
+        add(&mut signal[range(place)], &s);
+        let (out, columns) = clean(
+            &signal,
+            &Settings {
+                sibilance_db: 6.0,
+                ..off()
+            },
+        );
+        let inside = (4.22, 4.30);
+        let taken = rms_db(&out[range(inside)]) - rms_db(&signal[range(inside)]);
+        let phrase = (3.6, 4.15);
+        let kept = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
+        println!(
+            "sibilant {taken:.1} dB, voice {kept:.3} dB, marked {:.2}",
+            kinds(&columns, inside, kind::SIBILANT)
+        );
+        assert!((-6.3..-5.0).contains(&taken), "{taken}");
+        assert!(kept.abs() < 0.05, "{kept}");
+        assert!(kinds(&columns, inside, kind::SIBILANT) > 0.9);
+    }
+
+    #[test]
+    fn the_bottom_of_a_pop_is_turned_down() {
+        let mut signal = phrases();
+        // A thump at 60 Hz that dies in 40 ms, as loud as the voice, right at the start of a phrase.
+        let at = (3.5 * RATE) as usize;
+        for n in 0..(0.12 * RATE) as usize {
+            let time = n as f64 / RATE;
+            signal[at + n] += 0.3 * (TAU * 60.0 * time).sin() * (-time / 0.04).exp();
+        }
+        let (out, columns) = clean(&signal, &Settings { pop_db: 12.0, ..off() });
+        let place = (3.5, 3.58);
+        let low = |signal: &[f64]| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (n, x) in signal[range(place)].iter().enumerate() {
+                re += x * (TAU * 60.0 * n as f64 / RATE).cos();
+                im += x * (TAU * 60.0 * n as f64 / RATE).sin();
+            }
+            db(re * re + im * im)
+        };
+        let taken = low(&out) - low(&signal);
+        let phrase = (3.7, 4.9);
+        let kept = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
+        println!(
+            "pop {taken:.1} dB, voice {kept:.3} dB, marked {:.2}",
+            kinds(&columns, place, kind::POP)
+        );
+        assert!(taken < -6.0, "{taken}");
+        assert!(kept.abs() < 0.05, "{kept}");
+        assert_eq!(kinds(&columns, (1.1, 2.4), kind::POP), 0.0);
+    }
+
+    #[test]
+    fn the_gaps_go_down_and_the_phrases_start_whole() {
+        let mut signal = phrases();
+        add(&mut signal, &Noise(9).white(6.0, -60.0));
+        let (out, columns) = clean(&signal, &Settings { gap_db: 20.0, ..off() });
+        let gap = (2.9, 3.4);
+        let taken = rms_db(&out[range(gap)]) - rms_db(&signal[range(gap)]);
+        println!("gap {taken:.1} dB, marked {:.2}", kinds(&columns, gap, kind::GAP));
+        assert!((-20.5..-19.0).contains(&taken), "{taken}");
+        for phrase in [(1.0, 1.05), (1.1, 2.4), (2.44, 2.5), (3.5, 3.55), (3.6, 4.9)] {
+            let kept = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
+            assert!(kept.abs() < 0.5, "{phrase:?}: {kept}");
+        }
+    }
+
+    #[test]
+    fn what_is_taken_off_and_what_is_left_add_up_to_what_came_in() {
+        let mut signal = phrases();
+        add(&mut signal, &Noise(11).white(6.0, -50.0));
+        let (wet, _) = clean(
+            &signal,
+            &Settings {
+                gap_db: 12.0,
+                ..Settings::default()
+            },
+        );
+        let (taken, _) = clean(
+            &signal,
+            &Settings {
+                gap_db: 12.0,
+                delta: true,
+                ..Settings::default()
+            },
+        );
+        let error: Vec<f64> = wet
+            .iter()
+            .zip(&taken)
+            .zip(&signal)
+            .map(|((w, t), s)| w + t - s)
+            .collect();
+        assert!(rms_db(&error) < -100.0, "{}", rms_db(&error));
+    }
+
+    #[test]
+    fn it_does_the_same_whatever_the_size_of_the_buffers() {
+        let mut signal = phrases();
+        add(&mut signal, &Noise(13).white(6.0, -50.0));
+        let settings = Settings {
+            gap_db: 12.0,
+            low_cut_hz: 80.0,
+            ..Settings::default()
+        };
+        let (reference, _) = clean_with(&signal, &settings, 512);
+        for block in [1, 37, 4096] {
+            let (out, _) = clean_with(&signal, &settings, block);
+            assert!(out == reference, "{block}");
+        }
+    }
+
+    #[test]
+    fn after_a_reset_it_does_what_a_new_one_does() {
+        let mut signal = phrases();
+        add(&mut signal, &Noise(21).white(6.0, -50.0));
+        let settings = Settings {
+            gap_db: 12.0,
+            low_cut_hz: 80.0,
+            ..Settings::default()
+        };
+        let run = |cleaner: &mut Cleaner| {
+            let mut buffer: Vec<f32> = signal.iter().map(|s| *s as f32).collect();
+            cleaner.process(&settings, &mut [&mut buffer], |_| {});
+            buffer
+        };
+        let mut cleaner = Cleaner::new(RATE, 1);
+        let first = run(&mut cleaner);
+        cleaner.reset();
+        assert!(run(&mut cleaner) == first);
+    }
+
+    #[test]
+    fn both_channels_get_the_same_gains() {
+        let mut signal = phrases();
+        add(&mut signal, &Noise(15).white(6.0, -50.0));
+        let mut cleaner = Cleaner::new(RATE, 2);
+        let mut left: Vec<f32> = signal.iter().map(|s| *s as f32).collect();
+        let mut right: Vec<f32> = signal.iter().map(|s| 0.5 * *s as f32).collect();
+        cleaner.process(
+            &Settings {
+                gap_db: 12.0,
+                click: 0.0,
+                ..Settings::default()
+            },
+            &mut [&mut left, &mut right],
+            |_| {},
+        );
+        let worst = left
+            .iter()
+            .zip(&right)
+            .map(|(l, r)| (0.5 * l - r).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "{worst}");
+    }
+
+    #[test]
+    fn it_works_at_every_sample_rate_and_stays_finite() {
+        // The last ones are no rate to record at, but a host may ask for them.
+        for rate in [
+            44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0, 1_000.0, 8_000.0, 22_050.0, 768_000.0,
+        ] {
+            let mut cleaner = Cleaner::new(rate, 2);
+            let milliseconds = cleaner.latency() as f64 / rate * 1e3;
+            if (44_100.0..=192_000.0).contains(&rate) {
+                assert!((130.0..155.0).contains(&milliseconds), "{rate}: {milliseconds}");
+            }
+            let mut seed = Noise(17);
+            let settings = Settings {
+                low_cut_hz: 100.0,
+                gap_db: 40.0,
+                click: 1.0,
+                ..Settings::default()
+            };
+            for amplitude in [0.0f32, 1.0, 1e6, f32::NAN, f32::INFINITY, 1e-30, 0.1] {
+                let mut left: Vec<f32> = (0..20_000).map(|_| amplitude * seed.next() as f32).collect();
+                let mut right = left.clone();
+                cleaner.process(&settings, &mut [&mut left, &mut right], |column| {
+                    assert!(column.gain_db.is_finite() && column.input.is_finite() && column.output.is_finite());
+                });
+                assert!(left.iter().chain(&right).all(|x| x.is_finite()), "{rate} {amplitude}");
+            }
+        }
+    }
+}

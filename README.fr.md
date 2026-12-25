@@ -1,0 +1,187 @@
+# Épure
+
+*[English](README.md) · Français*
+
+Un **nettoyeur de voix en temps réel**, en plugin CLAP et VST3 pour Linux. Six parties, chacune
+avec son interrupteur et un seul bouton : le bruit de fond, les clics de bouche, les plosives, les
+sifflantes, les respirations et les silences entre les phrases, plus un coupe-bas. L'affichage
+montre ce qui sort et, par-dessus, ce qui a été retiré, dans la couleur de la partie qui l'a
+retiré.
+
+![L'interface d'Épure](docs/epure.fr.png)
+
+Il se pose sur la piste et travaille pendant la lecture : pas de transfert de la prise vers le
+plugin, pas d'analyse préalable. Le prix est un retard fixe de 139 ms à 48 kHz, que l'hôte
+compense.
+
+## État du projet
+
+Épure est tout neuf : c'est sa première version, et **elle n'a encore été écoutée par personne**.
+Tout ce qui suit a été vérifié par la mesure seulement.
+
+- Par les tests automatiques, sur des signaux construits (voix de synthèse, bruits filtrés) :
+  ce que chaque partie retire et ce qu'elle laisse (tableau ci-dessous), la reconstruction exacte
+  quand tout est coupé, le retard, le bypass, l'écoute du retiré, l'indépendance à la taille de
+  tampon, les deux canaux traités pareillement, toutes les fréquences d'échantillonnage, les
+  échantillons invalides.
+- Sur quatre vraies prises de voix chantée (48 kHz, 24 bits) : les respirations, sifflantes et
+  silences trouvés sont plausibles en nombre et en durée. Sur l'une d'elles, mesurée bande par
+  bande, les notes ne sont pas touchées (0,0 dB d'écart de 150 Hz à 1,5 kHz sur les passages
+  chantés, 0,5 à 0,9 dB au-dessus de 1,5 kHz, où agissent les sifflantes et le bruit). Personne
+  n'a vérifié à l'oreille que chaque marque tombe sur le bon son.
+- L'interface, sur des captures du binaire autonome, en français et en anglais.
+- Le plugin CLAP passe clap-validator (voir [Validation](#validation)), y compris en version de
+  débogage, où toute allocation de mémoire pendant le traitement arrête le programme.
+
+| Mesuré sur signaux construits | Réglage | Résultat |
+|---|---|---|
+| Souffle à −55 dBFS entre deux phrases | Bruit 12 dB | −12,0 dB dans le silence, −7 dB sous la voix, voix à 0,0 dB |
+| Ronflette (100 Hz et harmoniques) | Bruit 12 dB | −12,0 dB dans le silence, voix à 0,0 dB |
+| Respiration de 300 ms, 30 dB sous la voix | Respirations 12 dB | −12,0 dB ; consonne de 40 ms collée à une note : 0,0 dB |
+| « s » de 120 ms, 12 dB sous la voix | Sifflantes 6 dB | −5,4 dB sur le « s », voix à 0,0 dB |
+| Coup à 60 Hz en début de phrase | Plosives 12 dB | −9,2 dB à 60 Hz, voix à 0,0 dB |
+| Cinq clics de 0,3 ms dans une voyelle | Clics 50 % | cinq trouvés, réparés à −23 dB ; aucun sur une voyelle propre de 90 à 440 Hz |
+| Silence bruité entre deux phrases | Silences 20 dB | −20,0 dB ; débuts et fins de phrase à moins de 0,5 dB |
+
+### Ce qu'Épure ne fait pas
+
+- **Enlever la réverbération de la pièce**, ni un bruit qui change sans cesse (circulation,
+  conversation derrière). Le bruit doit durer pour être appris.
+- **Niveler la voix.** Aucun gain n'est ajouté nulle part : Épure ne fait que retirer.
+- **Corriger une prise saturée**, ou reconstruire des aigus ou des graves absents.
+- **Éditer à la main** : on ne peut pas reprendre une respiration ou un clic un par un.
+
+## Les sept parties
+
+Dans l'ordre où le son les traverse. Le titre de chaque carte est son interrupteur.
+
+| Partie | Bouton | Ce qu'elle fait |
+|---|---|---|
+| **Coupe-bas** (hors service au départ) | Fréquence, 20 à 250 Hz | Coupe sous la fréquence choisie, à 12 dB par octave. |
+| **Clics** | Sensibilité, 0 à 100 % | Les claquements de langue et de lèvres, jusqu'à 3 ms. Ils sont retrouvés parce que la voix ne peut pas les produire, puis redessinés d'après ce qui les entoure. Trop haut, des attaques de consonnes sont adoucies. |
+| **Bruit** | Réduction, 0 à 30 dB | Le spectre du bruit est appris en continu entre les notes ; chaque bande est baissée de ce que le bruit y pèse, jamais de plus que la valeur choisie. Il faut une ou deux secondes de pause pour l'apprendre. |
+| **Plosives** | Réduction, 0 à 24 dB | Quand le bas du spectre (sous 120 Hz) saute au-dessus de son habitude et l'emporte sur le reste, il est baissé le temps du coup. Rien n'est touché au-dessus de 260 Hz. |
+| **Sifflantes** | Réduction, 0 à 12 dB | Un son dont le haut (au-dessus de 4 kHz) pèse plus que le milieu. Seul le haut est baissé, d'autant plus que la sifflante est forte par rapport aux notes. |
+| **Respirations** | Réduction, 0 à 30 dB | Un son sans hauteur, au moins 12 dB sous les notes fortes, qui n'est pas une sifflante et dure au moins 70 ms. Baissé, pas coupé. |
+| **Silences** (hors service au départ) | Réduction, 0 à 60 dB | Ce qui reste à plus de 120 ms après la dernière note et 60 ms avant la suivante. Les respirations n'en font pas partie : elles gardent leur propre réglage. |
+
+En haut : **Écouter le retiré** fait entendre ce qui est enlevé au lieu de ce qui reste (si on y
+reconnaît la voix, c'est trop) ; **Bypass** laisse passer le son tel quel avec le même retard ;
+**Figer** arrête le défilement ; **5 s / 10 s / 20 s** choisit la durée affichée.
+
+### L'affichage
+
+- En clair, le niveau de ce qui sort, en décibels.
+- Par-dessus, en couleur, ce qui a été retiré à cet instant : vert d'eau pour le bruit, rose pour
+  un clic, orange pour une plosive, jaune pour une sifflante, violet pour une respiration, gris
+  pour un silence. Ce sont les couleurs des cartes.
+- Tout en haut, quatre rangées de marques situent les respirations, sifflantes, plosives et clics
+  reconnus, qu'ils soient baissés ou non.
+- Dans chaque carte : la réduction du moment, et le nombre de fois où la partie a trouvé quelque
+  chose dans ce qui est affiché.
+
+## Comment ça marche
+
+Le son est découpé en trames de 21 ms qui se recouvrent, une toutes les 5 ms. Chaque trame est
+décrite : son niveau, sa périodicité (une note est périodique, un souffle non), la répartition de
+son énergie entre le bas, le milieu et le haut. Les trames attendent 90 ms avant de sortir, pour
+que la décision prise sur l'une connaisse la suite : un souffle qui dure est une respiration, un
+souffle qui devient une note est une consonne. C'est de là que vient l'essentiel du retard.
+
+- **Bruit** : suivi du spectre du bruit par moyenne récursive contrôlée par les minima
+  (I. Cohen et B. Berdugo, *Noise estimation by minima controlled recursive averaging for robust
+  speech enhancement*, IEEE Signal Processing Letters, 2002), limité ici aux trames sans note pour
+  qu'une note tenue ne soit jamais prise pour du bruit ; gain de Wiener sur l'estimation « dirigée
+  par la décision » (Y. Ephraim et D. Malah, *Speech enhancement using a minimum mean-square error
+  short-time spectral amplitude estimator*, IEEE Trans. ASSP, 1984), qui évite le bruit
+  « musical ».
+- **Clics** : détection par l'erreur d'un prédicteur linéaire et interpolation au sens des
+  moindres carrés (S. Godsill et P. Rayner, *Digital Audio Restoration*, Springer, 1998). Une
+  voix ajoute une difficulté : le prédicteur se trompe aussi à chaque fermeture des cordes
+  vocales. L'erreur est donc comparée à ce qu'atteignent les millisecondes voisines, où ces
+  impulsions reviennent et où un clic est seul.
+- **Respirations** : les durées retenues viennent de T. Nakano, J. Ogata, M. Goto et Y. Hiraga,
+  *Analysis and Automatic Detection of Breath Sounds in Unaccompanied Singing Voice* (ICMPC 2008) :
+  1488 respirations chantées, de 50 ms à 1,2 s, avec un pic spectral vers 1,6 à 1,7 kHz. La
+  détection elle-même est faite de règles simples, pas du modèle statistique de cet article.
+- **Sifflantes, plosives, silences** : règles écrites pour Épure à partir des descripteurs
+  ci-dessus.
+
+### Pourquoi pas un réseau de neurones
+
+Les nettoyeurs du commerce en utilisent. Le meilleur modèle libre trouvé, DeepFilterNet 3
+(H. Schröter et al., 2023, licence MIT/Apache), a été essayé : il tourne à 2 % d'un cœur, mais il
+est entraîné sur de la parole. Sur une prise de voix chantée, il retirait 4 dB en moyenne sur les
+notes, et jusqu'à 20 dB sur certaines. Il a été écarté. Les méthodes retenues enlèvent moins de
+choses (ni réverbération, ni bruits changeants) mais ne touchent pas aux notes.
+
+## Limites connues
+
+- **Retard** : 6656 échantillons à 44,1 et 48 kHz (151 et 139 ms), le double à 88,2 et 96 kHz, le
+  quadruple à 176,4 et 192 kHz, soit toujours 139 ou 151 ms. Il ne change jamais pendant la
+  lecture. Épure ne convient donc pas au retour casque pendant l'enregistrement.
+- **Le bruit est appris à l'écoute** : au démarrage, la première ou les deux premières secondes
+  sans note servent à l'apprendre, et le bruit n'est pas encore baissé pendant ce temps. Sur une
+  prise sans aucune pause, il n'est jamais appris.
+- **Une respiration à peine plus forte que le bruit de fond** (moins de 4 dB au-dessus) n'est pas
+  reconnue comme telle ; c'est la partie Bruit qui la baisse.
+- **Une consonne soufflée longue et isolée** (« f », « h » de plus de 70 ms loin d'une note) peut
+  être prise pour une respiration.
+- **Un son périodique dans les silences** (retour de casque, instrument voisin) compte comme une
+  note : les silences ne se ferment pas dessus.
+- **Clics dans une note forte** : ils ne sont repris que s'ils dépassent nettement les impulsions
+  de la voix. Ceux qu'on entend sont surtout entre les mots, où ils sont trouvés.
+- **Stéréo** : les deux canaux reçoivent les mêmes gains, calculés sur leur somme.
+- **Charge processeur** : 1,6 % d'un cœur en stéréo à 48 kHz sur la machine de développement.
+
+## Installation
+
+Il faut Rust (1.88 ou plus récent) et, sous Linux, les paquets de développement de X11, XCB,
+OpenGL, ALSA et JACK.
+
+```sh
+cargo xtask bundle epure --release
+cp packaging/install.sh target/bundled/
+target/bundled/install.sh          # le plugin CLAP, dans ~/.clap
+target/bundled/install.sh vst3     # ou le plugin VST3, dans ~/.vst3
+```
+
+N'installez qu'un des deux formats, sinon l'hôte listera le plugin deux fois.
+
+Pour regarder l'interface sans hôte, avec une prise fabriquée qui passe en boucle :
+
+```sh
+EPURE_DEMO=1 cargo run --release -- --backend dummy
+EPURE_TAKE=ma-prise.wav cargo run --release -- --backend dummy   # ou une vraie prise à 48 kHz
+```
+
+Pour nettoyer un fichier et lire ce qui a été trouvé :
+
+```sh
+cargo run --release --example render -- prise.wav propre.wav breath=12 gap=20 verbose=1
+```
+
+## Validation
+
+```sh
+cargo test --lib
+clap-validator validate target/bundled/Epure.clap --only-failed \
+  --exclude 'state-(invalid-random|reproducibility)'
+```
+
+Deux familles de tests de clap-validator sont écartées, pour des raisons qui tiennent à nih-plug
+et non à Épure : `state-invalid-random` (nih-plug alloue la longueur qu'annonce un état abîmé) et
+`state-reproducibility-*` (le validateur attend depuis juillet 2026 un nouveau parcours des
+paramètres après le chargement d'un état, que nih-plug ne demande pas).
+
+## À faire
+
+- Écouter : c'est la première chose, sur des voix chantées et parlées.
+- Affiner les seuils de détection d'après cette écoute.
+- Un manuel, comme celui de Relief.
+
+## Licence
+
+GPL-3.0-or-later. Épure est construit avec [nih-plug](https://github.com/robbert-vdh/nih-plug)
+(ISC), [egui](https://github.com/emilk/egui) (MIT/Apache-2.0) et
+[RealFFT](https://github.com/HEnquist/realfft) (MIT).

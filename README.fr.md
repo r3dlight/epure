@@ -234,6 +234,21 @@ et non à Épure : `state-invalid-random` (nih-plug alloue la longueur qu'annonc
 `state-reproducibility-*` (le validateur attend depuis juillet 2026 un nouveau parcours des
 paramètres après le chargement d'un état, que nih-plug ne demande pas).
 
+## Intégration continue
+
+`.github/workflows/ci.yml` s'exécute à chaque push et à chaque pull request. Sous Linux x86-64 il
+vérifie la mise en forme et les avertissements, lance les tests, crée les plugins, valide la version
+CLAP avec clap-validator et met à disposition une archive contenant les deux plugins, le script
+d'installation, la licence et les README. Sous Windows x86-64 il lance les tests, crée les plugins, les valide et met à disposition une
+archive zip, qui contient `install.bat` : un double-clic copie le plugin CLAP dans
+`%LOCALAPPDATA%\Programs\Common\CLAP`, le dossier de l'utilisateur courant, sans droits
+d'administrateur (`install.bat vst3` pour le plugin VST3, `install.bat uninstall` pour retirer les
+deux). **Personne n'a lancé la version Windows dans un hôte, et ce script n'a jamais été exécuté
+sur une machine Windows.** Pousser une étiquette comme `v0.1.0`,
+qui doit correspondre à la version de `Cargo.toml`, publie en plus une version avec ces archives et
+leurs sommes de contrôle. C'est la version Linux qui décide : si Windows échoue, la version sort
+sans son archive. macOS n'est pas compilé.
+
 ## À faire
 
 - Écouter : c'est la première chose, sur des voix chantées et parlées.

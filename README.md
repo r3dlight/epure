@@ -228,6 +228,19 @@ Two families of clap-validator tests are left out, for reasons that lie in nih-p
 `state-reproducibility-*` (since July 2026 the validator wants a parameter rescan after a state
 is loaded, which nih-plug does not ask for).
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request. On Linux x86-64 it checks the
+formatting and the lints, runs the tests, bundles the plugins, validates the CLAP build with
+clap-validator and uploads an archive with both plugins, the installation script, the licence and
+the READMEs. On Windows x86-64 it runs the tests, bundles, validates and uploads a zip archive, which holds
+`install.bat`: double-clicking it copies the CLAP plugin to `%LOCALAPPDATA%\Programs\Common\CLAP`,
+the folder of the current user, without administrator rights (`install.bat vst3` for the VST3
+plugin, `install.bat uninstall` to remove both). **Nobody has run the Windows build in a host, and
+that script has never been run on a Windows machine.** Pushing a tag such as `v0.1.0`, which must match the version in
+`Cargo.toml`, also publishes a release with these archives and their checksums. The Linux build
+decides: if Windows fails, the release goes out without its archive. macOS is not built.
+
 ## To do
 
 - Listen: that comes first, on sung and spoken voices.

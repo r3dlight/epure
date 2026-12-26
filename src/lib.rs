@@ -84,6 +84,8 @@ pub struct EpureParams {
     pub delta: BoolParam,
     #[id = "bypass"]
     pub bypass: BoolParam,
+    #[id = "centre"]
+    pub centre: BoolParam,
 
     /// How the display is drawn: nothing the sound depends on.
     #[id = "zoom"]
@@ -144,6 +146,7 @@ impl Default for EpureParams {
             gap: decibels("Gap reduction", 20.0, 60.0),
             delta: BoolParam::new("Listen to what is taken off", demo == "delta"),
             bypass: BoolParam::new("Bypass", demo == "bypass").make_bypass(),
+            centre: BoolParam::new("Centre a one-sided take", true),
             zoom: EnumParam::new("Display length", ZoomParam::Medium).non_automatable(),
         }
     }
@@ -168,6 +171,7 @@ impl EpureParams {
             gap_db: when(&self.gap_on, &self.gap),
             delta: self.delta.value(),
             bypass: self.bypass.value(),
+            centre: self.centre.value(),
         }
     }
 }
@@ -180,6 +184,8 @@ pub struct Epure {
     sample_rate: f64,
     demo: Vec<f32>,
     demo_at: usize,
+    /// `EPURE_DEMO=side` plays the demonstration on the right channel only.
+    demo_on_one_side: bool,
 }
 
 impl Default for Epure {
@@ -192,6 +198,7 @@ impl Default for Epure {
             sample_rate: 48_000.0,
             demo: Vec::new(),
             demo_at: 0,
+            demo_on_one_side: false,
         }
     }
 }
@@ -245,6 +252,7 @@ impl Plugin for Epure {
         if DEMO.load(Ordering::Relaxed) {
             self.demo = DEMO_TAKE.get().cloned().unwrap_or_else(|| demo::take(self.sample_rate));
             self.demo_at = 0;
+            self.demo_on_one_side = std::env::var("EPURE_DEMO").is_ok_and(|demo| demo == "side");
         }
         true
     }
@@ -265,13 +273,19 @@ impl Plugin for Epure {
             for index in 0..channels.first().map_or(0, |channel| channel.len()) {
                 let sample = self.demo[self.demo_at];
                 self.demo_at = (self.demo_at + 1) % self.demo.len();
-                for channel in channels.iter_mut() {
-                    channel[index] = sample;
+                let last = channels.len() - 1;
+                for (at, channel) in channels.iter_mut().enumerate() {
+                    channel[index] = if self.demo_on_one_side && at != last {
+                        0.0
+                    } else {
+                        sample
+                    };
                 }
             }
         }
         let scope = &*self.scope;
         self.cleaner.process(&settings, channels, |column| scope.push(&column));
+        scope.set_lone(self.cleaner.lone().filter(|_| settings.centre));
         // What is still waiting inside comes out after the sound has stopped.
         ProcessStatus::Tail(self.cleaner.latency() as u32)
     }

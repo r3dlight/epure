@@ -22,8 +22,8 @@ Tout ce qui suit a été vérifié par la mesure seulement.
 - Par les tests automatiques, sur des signaux construits (voix de synthèse, bruits filtrés) :
   ce que chaque partie retire et ce qu'elle laisse (tableau ci-dessous), la reconstruction exacte
   quand tout est coupé, le retard, le bypass, l'écoute du retiré, l'indépendance à la taille de
-  tampon, les deux canaux traités pareillement, toutes les fréquences d'échantillonnage, les
-  échantillons invalides.
+  tampon, les deux canaux traités pareillement, le centrage d'une prise d'un seul côté, toutes
+  les fréquences d'échantillonnage, les échantillons invalides.
 - Sur quatre vraies prises de voix chantée (48 kHz, 24 bits) : les respirations, sifflantes et
   silences trouvés sont plausibles en nombre et en durée. Sur l'une d'elles, mesurée bande par
   bande, les notes ne sont pas touchées (0,0 dB d'écart de 150 Hz à 1,5 kHz sur les passages
@@ -37,11 +37,13 @@ Tout ce qui suit a été vérifié par la mesure seulement.
 |---|---|---|
 | Souffle à −55 dBFS entre deux phrases | Bruit 12 dB | −11,9 dB dans le silence, −7 dB sous la voix, voix à 0,0 dB |
 | Ronflette (100 Hz et harmoniques) | Bruit 12 dB | −12,0 dB dans le silence, voix à 0,0 dB |
-| Respiration de 300 ms, 30 dB sous la voix | Respirations 12 dB | −12,0 dB ; consonne de 40 ms collée à une note : 0,0 dB |
+| Respiration de 300 ms, 30 dB sous la voix | Respirations 12 dB | −11,7 dB ; consonne soufflée de 60 à 120 ms collée à une note : 0,0 dB |
 | « s » de 120 ms, 12 dB sous la voix | Sifflantes 6 dB | −5,4 dB sur le « s », voix à 0,0 dB |
-| Coup à 60 Hz en début de phrase | Plosives 12 dB | −9,2 dB à 60 Hz, voix à 0,0 dB |
+| Coup à 60 Hz en début de phrase | Plosives 12 dB | −9,1 dB à 60 Hz, voix à 0,0 dB ; note grave fredonnée à 90 Hz : 0,0 dB |
 | Cinq clics de 0,3 ms dans une voyelle | Clics 50 % | cinq trouvés, réparés à −23 dB ; aucun sur une voyelle propre de 90 à 440 Hz |
-| Silence bruité entre deux phrases | Silences 20 dB | −20,0 dB ; débuts et fins de phrase à moins de 0,5 dB |
+| Silence bruité entre deux phrases | Silences 20 dB | −20,0 dB ; débuts et fins de phrase à moins de 0,5 dB ; consonne finale 100 à 300 ms après la note : moins de 1,5 dB |
+| Lecture lancée au milieu d'une note | réglages de départ | note à 0,0 dB (elle n'est pas prise pour du bruit) |
+| Voix craquée, impulsions de 25 à 60 Hz | Clics 50 % | 2 fausses détections au plus, au tout début |
 
 ### Ce qu'Épure ne fait pas
 
@@ -60,14 +62,37 @@ Dans l'ordre où le son les traverse. Le titre de chaque carte est son interrupt
 | **Coupe-bas** (hors service au départ) | Fréquence, 20 à 250 Hz | Coupe sous la fréquence choisie, à 12 dB par octave. |
 | **Clics** | Sensibilité, 0 à 100 % | Les claquements de langue et de lèvres, jusqu'à 3 ms. Ils sont retrouvés parce que la voix ne peut pas les produire, puis redessinés d'après ce qui les entoure. Trop haut, des attaques de consonnes sont adoucies. |
 | **Bruit** | Réduction, 0 à 30 dB | Le spectre du bruit est appris en continu entre les notes. Une bande au niveau du bruit est baissée de la valeur choisie ; une bande qui le dépasse de 9 dB ou plus n'est pas touchée du tout, pour que rien de la voix ne parte avec le bruit. Il faut une ou deux secondes de pause pour l'apprendre. |
-| **Plosives** | Réduction, 0 à 24 dB | Quand le bas du spectre (sous 120 Hz) saute au-dessus de son habitude et l'emporte sur le reste, il est baissé le temps du coup. Rien n'est touché au-dessus de 260 Hz. |
+| **Plosives** | Réduction, 0 à 24 dB | Quand le bas du spectre (sous 120 Hz) saute au-dessus de son habitude, l'emporte sur le reste et retombe en moins de 80 ms, il est baissé le temps du coup. Une note grave, dont le bas dure, n'est pas touchée. Rien n'est touché au-dessus de 260 Hz. |
 | **Sifflantes** | Réduction, 0 à 12 dB | Un son dont le haut (au-dessus de 4 kHz) pèse plus que le milieu. Seul le haut est baissé, d'autant plus que la sifflante est forte par rapport aux notes. |
-| **Respirations** | Réduction, 0 à 30 dB | Un son sans hauteur, au moins 12 dB sous les notes fortes, qui n'est pas une sifflante et dure au moins 70 ms. Baissé, pas coupé. |
-| **Silences** (hors service au départ) | Réduction, 0 à 60 dB | Ce qui reste à plus de 120 ms après la dernière note et 60 ms avant la suivante. Les respirations n'en font pas partie : elles gardent leur propre réglage. |
+| **Respirations** | Réduction, 0 à 30 dB | Un son sans hauteur, au moins 12 dB sous les notes fortes, qui n'est pas une sifflante et dure au moins 70 ms. S'il dure moins de 130 ms et qu'une note le suit aussitôt, c'est la consonne de cette note : il n'est pas touché. Baissé, pas coupé. |
+| **Silences** (hors service au départ) | Réduction, 0 à 60 dB | Ce qui reste près du bruit de fond, à plus de 120 ms après la dernière note et 60 ms avant la suivante. Ce qui dépasse le bruit de 12 dB (une consonne finale, par exemple) n'en fait pas partie, les respirations non plus : elles gardent leur propre réglage. |
 
 En haut : **Écouter le retiré** fait entendre ce qui est enlevé au lieu de ce qui reste (si on y
-reconnaît la voix, c'est trop) ; **Bypass** laisse passer le son tel quel avec le même retard ;
+reconnaît la voix, c'est trop ; ce que coupe le coupe-bas n'y figure pas, car un filtre décale
+aussi les phases et ferait entendre la voix entière) ; **Centrer** rejoue des deux côtés une prise qui n'est que d'un
+côté (voir ci-dessous) ; **Bypass** laisse passer le son sans le nettoyer, avec le même retard ;
 **Figer** arrête le défilement ; **5 s / 10 s / 20 s** choisit la durée affichée.
+
+### Une prise d'un seul côté
+
+Un micro enregistré sur une entrée d'une paire stéréo donne une piste dont un canal porte la voix
+et l'autre rien : elle ne sort que d'une enceinte. Avec **Centrer** (en service au départ), Épure
+le remarque et joue le canal qui porte la prise sur les deux sorties, au même niveau, comme le
+ferait une piste mono. Une note affichée en bas de l'onde le signale.
+
+- Un canal est tenu pour vide quand il reste 30 dB sous l'autre pendant que celui-ci sonne. La
+  décision est prise à l'entrée, donc avant que la première note ne sorte, et elle tient pendant
+  les pauses.
+- Dès que l'autre canal porte quelque chose (à moins de 20 dB du plus fort qu'ait été le premier),
+  chacun retrouve sa place, en un fondu de 30 ms. Une prise présente des deux côtés, même très
+  déséquilibrée, n'est jamais touchée.
+- Le canal qui porte la prise n'est pas modifié, et aucun gain n'est ajouté. La voix sonne plus
+  fort simplement parce qu'elle sort des deux enceintes.
+- Le Bypass garde le centrage, pour que la comparaison se fasse au même endroit. Pour entendre la
+  piste telle qu'elle est, coupez Centrer.
+
+Le mieux reste d'enregistrer en mono : dans Bitwig, choisir l'entrée du micro seule plutôt que la
+paire stéréo.
 
 ### L'affichage
 
@@ -129,13 +154,24 @@ choses (ni réverbération, ni bruits changeants) mais ne touchent pas aux notes
   prise sans aucune pause, il n'est jamais appris.
 - **Une respiration à peine plus forte que le bruit de fond** (moins de 4 dB au-dessus) n'est pas
   reconnue comme telle ; c'est la partie Bruit qui la baisse.
-- **Une consonne soufflée longue et isolée** (« f », « h » de plus de 70 ms loin d'une note) peut
-  être prise pour une respiration.
+- **Une consonne soufflée** (« h », « f » sourd) de plus de 70 ms loin d'une note, ou de plus de
+  130 ms collée à une note, peut être prise pour une respiration. Une voix chuchotée aussi.
+- **Le début d'une respiration** n'est baissé qu'une fois qu'elle est reconnue : les 50 premières
+  millisecondes environ restent telles quelles, et une respiration de moins de 130 ms n'est
+  baissée que sur sa fin.
+- **Plosives** : un coup grave qui dure plus de 80 ms, ou qu'une note grave suit sans que le bas
+  retombe, n'est pas baissé.
+- **Une prise qui commence au milieu d'une note tenue plus de 3 s** sans le moindre silence : la
+  note finit par être prise pour un ronflement, jusqu'à la première pause.
 - **Un son périodique dans les silences** (retour de casque, instrument voisin) compte comme une
   note : les silences ne se ferment pas dessus.
 - **Clics dans une note forte** : ils ne sont repris que s'ils dépassent nettement les impulsions
-  de la voix. Ceux qu'on entend sont surtout entre les mots, où ils sont trouvés.
-- **Stéréo** : les deux canaux reçoivent les mêmes gains, calculés sur leur somme.
+  de la voix. Ceux qu'on entend sont surtout entre les mots, où ils sont trouvés. Un clic qui en
+  suit un autre plus fort à moins de 60 ms peut être manqué : c'est le prix pour ne pas toucher à
+  une voix craquée.
+- **Stéréo** : les deux canaux reçoivent les mêmes gains, calculés sur leur somme. Quand
+  l'hôte remet le plugin à zéro (ce qu'il peut faire en relançant la lecture), le centrage d'une
+  prise d'un seul côté se décide de nouveau à la première note.
 - **Charge processeur** : 1,6 % d'un cœur en stéréo à 48 kHz sur la machine de développement.
 
 ## Installation

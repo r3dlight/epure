@@ -20,7 +20,7 @@ follows was checked by measurement only.
 - By the automatic tests, on built signals (a synthetic voice, filtered noises): what each part
   takes off and what it leaves (table below), exact reconstruction with everything off, the
   delay, the bypass, listening to what is removed, independence from the buffer size, both
-  channels treated alike, every sample rate, invalid samples.
+  channels treated alike, the centring of a one-sided take, every sample rate, invalid samples.
 - On four real takes of a sung voice (48 kHz, 24 bits): the breaths, sibilants and gaps found are
   plausible in number and in length. On one of them, measured band by band, the notes are left
   alone (0.0 dB of change from 150 Hz to 1.5 kHz over the sung passages, 0.5 to 0.9 dB above
@@ -34,11 +34,13 @@ follows was checked by measurement only.
 |---|---|---|
 | Hiss at −55 dBFS between two phrases | Noise 12 dB | −11.9 dB in the gap, −7 dB under the voice, voice at 0.0 dB |
 | Hum (100 Hz and harmonics) | Noise 12 dB | −12.0 dB in the gap, voice at 0.0 dB |
-| Breath of 300 ms, 30 dB under the voice | Breaths 12 dB | −12.0 dB; a 40 ms consonant right against a note: 0.0 dB |
+| Breath of 300 ms, 30 dB under the voice | Breaths 12 dB | −11.7 dB; a breathy consonant of 60 to 120 ms right against a note: 0.0 dB |
 | "s" of 120 ms, 12 dB under the voice | Sibilance 6 dB | −5.4 dB on the "s", voice at 0.0 dB |
-| Thump at 60 Hz at the start of a phrase | Pops 12 dB | −9.2 dB at 60 Hz, voice at 0.0 dB |
+| Thump at 60 Hz at the start of a phrase | Pops 12 dB | −9.1 dB at 60 Hz, voice at 0.0 dB; a low note hummed at 90 Hz: 0.0 dB |
 | Five clicks of 0.3 ms in a vowel | Clicks 50 % | five found, repaired to −23 dB; none on a clean vowel from 90 to 440 Hz |
-| Noisy gap between two phrases | Gaps 20 dB | −20.0 dB; starts and ends of phrases within 0.5 dB |
+| Noisy gap between two phrases | Gaps 20 dB | −20.0 dB; starts and ends of phrases within 0.5 dB; a last consonant 100 to 300 ms after the note: less than 1.5 dB |
+| Playback started in the middle of a note | default settings | note at 0.0 dB (it is not taken for noise) |
+| Creaky voice, pulses at 25 to 60 Hz | Clicks 50 % | 2 false detections at most, at the very start |
 
 ### What Épure does not do
 
@@ -57,14 +59,37 @@ In the order the sound goes through them. The title of each card is its switch.
 | **Low cut** (off at first) | Frequency, 20 to 250 Hz | Cuts under the chosen frequency, at 12 dB per octave. |
 | **Clicks** | Sensitivity, 0 to 100 % | Tongue and lip smacks, up to 3 ms. They are found because a voice cannot make them, then drawn again from what surrounds them. Too high, and the attacks of consonants get softened. |
 | **Noise** | Reduction, 0 to 30 dB | The spectrum of the noise is learned all along between the notes. A band at the level of the noise is turned down by the chosen value; a band that exceeds it by 9 dB or more is not touched at all, so that nothing of the voice goes with the noise. It takes a second or two of pause to learn it. |
-| **Pops** | Reduction, 0 to 24 dB | When the bottom of the spectrum (under 120 Hz) jumps above its usual and outweighs the rest, it is turned down for as long as the blow lasts. Nothing is touched above 260 Hz. |
+| **Pops** | Reduction, 0 to 24 dB | When the bottom of the spectrum (under 120 Hz) jumps above its usual, outweighs the rest and falls back within 80 ms, it is turned down for as long as the blow lasts. A low note, whose bottom lasts, is not touched. Nothing is touched above 260 Hz. |
 | **Sibilance** | Reduction, 0 to 12 dB | A sound whose top (above 4 kHz) weighs more than its middle. Only the top is turned down, the more so as the sibilant is loud against the notes. |
-| **Breaths** | Reduction, 0 to 30 dB | A sound without pitch, at least 12 dB under the loud notes, that is not a sibilant and lasts at least 70 ms. Turned down, not cut. |
-| **Gaps** (off at first) | Reduction, 0 to 60 dB | What is left more than 120 ms after the last note and 60 ms before the next. Breaths are not part of it: they keep their own setting. |
+| **Breaths** | Reduction, 0 to 30 dB | A sound without pitch, at least 12 dB under the loud notes, that is not a sibilant and lasts at least 70 ms. If it lasts less than 130 ms and a note follows it at once, it is the consonant of that note: it is not touched. Turned down, not cut. |
+| **Gaps** (off at first) | Reduction, 0 to 60 dB | What is left near the background noise, more than 120 ms after the last note and 60 ms before the next. What stands 12 dB above the noise (a last consonant, for one) is not part of it, and neither are breaths: they keep their own setting. |
 
 At the top: **Hear what is removed** plays what is taken off instead of what is left (if the
-voice can be recognised in it, it is too much); **Bypass** lets the sound through as it is with
-the same delay; **Freeze** stops the scrolling; **5 s / 10 s / 20 s** chooses the length shown.
+voice can be recognised in it, it is too much; what the low cut takes is not in it, because a
+filter also shifts the phases and would let the whole voice be heard); **Centre** plays on both sides a take that is on
+one side only (see below); **Bypass** lets the sound through without cleaning it, with the same
+delay; **Freeze** stops the scrolling; **5 s / 10 s / 20 s** chooses the length shown.
+
+### A take on one side only
+
+A microphone recorded on one input of a stereo pair gives a track with the voice in one channel
+and nothing in the other: it comes out of one speaker only. With **Centre** (on at first), Épure
+notices it and plays the channel that carries the take on both outputs, at the same level, as a
+mono track would. A note at the bottom of the display says so.
+
+- A channel is held to be empty when it stays 30 dB under the other while that one is sounding.
+  This is decided on the way in, so before the first note comes out, and it holds through the
+  pauses.
+- As soon as the other channel carries something (within 20 dB of the loudest the first has
+  been), each goes back to its place, in a 30 ms fade. A take that is on both sides, however
+  lopsided, is never touched.
+- The channel that carries the take is not changed, and no gain is added. The voice sounds louder
+  only because it comes out of both speakers.
+- Bypass keeps the centring, so that the comparison is made in the same place. To hear the track
+  as it is, switch Centre off.
+
+Recording in mono is still the better way: in Bitwig, pick the input of the microphone alone
+rather than the stereo pair.
 
 ### The display
 
@@ -125,13 +150,24 @@ notes alone.
   pause, it is never learned.
 - **A breath hardly louder than the background noise** (less than 4 dB above) is not recognised
   as one; the Noise part turns it down.
-- **A long, lone breathy consonant** ("f", "h" of more than 70 ms away from a note) may be taken
-  for a breath.
+- **A breathy consonant** ("h", a dull "f") of more than 70 ms away from a note, or of more than
+  130 ms right against a note, may be taken for a breath. So may a whispered voice.
+- **The start of a breath** is only turned down once the breath is recognised: about the first
+  50 milliseconds stay as they are, and a breath shorter than 130 ms is only turned down towards
+  its end.
+- **Pops**: a low blow that lasts more than 80 ms, or that a low note follows without the bottom
+  falling back, is not turned down.
+- **A take that starts in the middle of a note held for more than 3 s** without the least
+  silence: the note ends up taken for a hum, until the first pause.
 - **A periodic sound in the gaps** (headphone spill, a neighbouring instrument) counts as a note:
   the gaps do not close on it.
 - **Clicks in a loud note**: they are only redrawn if they plainly exceed the pulses of the
-  voice. The ones that are heard are mostly between the words, where they are found.
-- **Stereo**: both channels get the same gains, worked out from their sum.
+  voice. The ones that are heard are mostly between the words, where they are found. A click that
+  follows a louder one within 60 ms may be missed: that is the price of leaving a creaky voice
+  alone.
+- **Stereo**: both channels get the same gains, worked out from their sum. When the host
+  resets the plugin (as it may when playback starts again), the centring of a one-sided take is
+  decided again at the first note.
 - **Processor use**: 1.6 % of a core in stereo at 48 kHz on the development machine.
 
 ## Installing

@@ -82,6 +82,7 @@ fn main() {
             "click" => settings.click = number,
             "gap" => settings.gap_db = number,
             "delta" => settings.delta = number > 0.0,
+            "centre" => settings.centre = number > 0.0,
             "gain" => channels
                 .iter_mut()
                 .flatten()

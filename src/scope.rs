@@ -14,6 +14,8 @@ pub struct Scope {
     written: AtomicU64,
     /// Seconds between two columns, as the bits of an `f32`.
     step: AtomicU32,
+    /// The channel being played on both sides, counted from one; zero for none.
+    lone: AtomicU32,
 }
 
 impl Default for Scope {
@@ -22,6 +24,7 @@ impl Default for Scope {
             columns: (0..LENGTH).map(|_| Default::default()).collect(),
             written: AtomicU64::new(0),
             step: AtomicU32::new((256.0f32 / 48_000.0).to_bits()),
+            lone: AtomicU32::new(0),
         }
     }
 }
@@ -38,6 +41,15 @@ fn unpack(byte: u32) -> f32 {
 impl Scope {
     pub fn set_step(&self, seconds: f64) {
         self.step.store((seconds as f32).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_lone(&self, channel: Option<usize>) {
+        self.lone.store(channel.map_or(0, |c| c as u32 + 1), Ordering::Relaxed);
+    }
+
+    /// The channel being played on both sides, if one carries the take alone.
+    pub fn lone(&self) -> Option<usize> {
+        (self.lone.load(Ordering::Relaxed) as usize).checked_sub(1)
     }
 
     pub fn step_seconds(&self) -> f32 {

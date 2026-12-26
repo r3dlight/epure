@@ -297,6 +297,20 @@ fn header(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut State, rect: Rect
     {
         set(setter, bypass, !bypass.value());
     }
+    let centre = &state.params.centre;
+    if button(
+        ui,
+        place(width_of(text.centre, 12.5) + 26.0),
+        "centre",
+        text.centre,
+        centre.value(),
+        OUTPUT,
+    )
+    .on_hover_text(text.centre_tip)
+    .clicked()
+    {
+        set(setter, centre, !centre.value());
+    }
     let delta = &state.params.delta;
     if button(
         ui,
@@ -462,6 +476,15 @@ fn draw_scope(ui: &mut egui::Ui, state: &mut State, rect: Rect) {
         );
         painter.rect_filled(back, 5.0, WARNING);
         painter.galley(back.min + vec2(8.0, 4.0), galley, FACE);
+    }
+    if let Some(side) = state.scope.lone().filter(|side| *side < 2) {
+        let galley = painter.layout_no_wrap(text.centred[side].to_owned(), FontId::proportional(11.5), TEXT);
+        let back = Rect::from_min_size(
+            pos2(plot.left() + 8.0, plot.bottom() - galley.size().y - 14.0),
+            galley.size() + vec2(14.0, 8.0),
+        );
+        painter.rect_filled(back, 5.0, WELL.gamma_multiply(0.85));
+        painter.galley(back.min + vec2(7.0, 4.0), galley, TEXT);
     }
 }
 

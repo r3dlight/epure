@@ -22,6 +22,9 @@ const SLICE_SECONDS: f64 = 0.005;
 /// pulses of a voice down to 70 Hz fall in one of those at least, before or after, a lone click
 /// in none.
 const NEIGHBOURS: usize = 1;
+/// The window only reaches 16 ms back. The pulses of a creaky voice are further apart than that,
+/// so what the stretches examined at the last steps reached counts as well, back to 60 ms.
+const EARLIER: usize = 5;
 /// Longest run of samples drawn again. Anything longer is not a click.
 const LONGEST_SECONDS: f64 = 0.003;
 /// Samples taken with a click before its first wrong sample and after its last, in seconds.
@@ -49,13 +52,16 @@ pub struct Declicker {
     right: Vec<f64>,
     /// Clicks drawn again since `take_clicks` was last called.
     clicks: u32,
+    /// Highest error found in the stretches examined at the last steps, newest first.
+    earlier: [f64; EARLIER],
 }
 
 impl Declicker {
     /// `scale` is 1 up to 48 kHz, 2 up to 96 kHz, 4 beyond.
     pub fn new(sample_rate: f64, scale: usize) -> Self {
         let window = WINDOW * scale;
-        let longest = (LONGEST_SECONDS * sample_rate).round() as usize;
+        // The cap only matters at rates nobody records at, where it keeps the memory sane.
+        let longest = ((LONGEST_SECONDS * sample_rate).round() as usize).min(1024);
         Self {
             scale,
             slice: (SLICE_SECONDS * sample_rate).round().max(8.0) as usize,
@@ -75,6 +81,7 @@ impl Declicker {
             matrix: vec![0.0; longest * longest],
             right: vec![0.0; longest],
             clicks: 0,
+            earlier: [0.0; EARLIER],
         }
     }
 
@@ -87,6 +94,7 @@ impl Declicker {
         self.ready.fill(0.0);
         self.phase = 0;
         self.clicks = 0;
+        self.earlier = [0.0; EARLIER];
     }
 
     pub fn take_clicks(&mut self) -> u32 {
@@ -116,6 +124,13 @@ impl Declicker {
 
     /// Looks for clicks in `from..to` of the buffer and draws them again.
     fn repair(&mut self, from: usize, to: usize, factor: f64) {
+        let reached = self.look(from, to, factor);
+        self.earlier.copy_within(..EARLIER - 1, 1);
+        self.earlier[0] = reached;
+    }
+
+    /// Does the work of `repair`, and gives the highest error found in `from..to`.
+    fn look(&mut self, from: usize, to: usize, factor: f64) -> f64 {
         let size = self.buffer.len();
         for ((w, x), window) in self.windowed.iter_mut().zip(&self.buffer).zip(&self.window) {
             *w = x * window;
@@ -130,12 +145,12 @@ impl Declicker {
         }
         // Silence, or nearly: nothing to predict from.
         if correlation[0] < 1e-12 * size as f64 {
-            return;
+            return 0.0;
         }
         // A trace of white noise keeps the predictor from chasing the last decimals.
         correlation[0] *= 1.0 + 1e-5;
         let Some(predictor) = levinson(&correlation) else {
-            return;
+            return 0.0;
         };
 
         for n in ORDER..size {
@@ -152,7 +167,8 @@ impl Declicker {
         // For each slice, what the others reach.
         self.sorted.clear();
         for own in 0..self.peaks.len() {
-            let mut highest = 0.0f64;
+            // The step before this one is the stretch right behind: it is in the window already.
+            let mut highest = self.earlier[1..].iter().fold(0.0f64, |m, e| m.max(*e));
             for (other, peak) in self.peaks.iter().enumerate() {
                 if other.abs_diff(own) > NEIGHBOURS {
                     highest = highest.max(*peak);
@@ -161,8 +177,12 @@ impl Declicker {
             self.sorted.push(highest * factor);
         }
         if self.sorted.iter().all(|l| *l <= 0.0) {
-            return;
+            return 0.0;
         }
+
+        // What this stretch reaches, clicks included: were they left out, the pulses of a creaky
+        // voice, once taken for clicks, would be taken for clicks for ever.
+        let reached = self.error[from..to].iter().fold(0.0f64, |m, e| m.max(*e));
 
         // Runs of wrong samples, each with a little margin, joined when they touch.
         let mut n = from;
@@ -187,6 +207,7 @@ impl Declicker {
             }
             n = end;
         }
+        reached
     }
 
     /// Draws `start..end` again so that the predictor is wrong as little as possible from
@@ -201,6 +222,8 @@ impl Declicker {
         for (lag, r) in self_correlation.iter_mut().enumerate() {
             *r = full[lag..].iter().zip(&full).map(|(a, b)| a * b).sum();
         }
+        // Kept aside, in a buffer that is free by now, should the system not be solved.
+        self.windowed[..count].copy_from_slice(&self.buffer[start..end]);
         for x in &mut self.buffer[start..end] {
             *x = 0.0;
         }
@@ -225,6 +248,8 @@ impl Declicker {
         }
         if cholesky_solve(&mut self.matrix[..count * count], &mut self.right[..count], count) {
             self.buffer[start..end].copy_from_slice(&self.right[..count]);
+        } else {
+            self.buffer[start..end].copy_from_slice(&self.windowed[..count]);
         }
         // The error of these samples is no longer the one of a click.
         for e in &mut self.error[start..end + ORDER] {
@@ -258,12 +283,15 @@ fn levinson(correlation: &[f64; ORDER + 1]) -> Option<[f64; ORDER]> {
     Some(a)
 }
 
-/// Solves the symmetric positive system in place; the answer replaces `right`.
+/// Solves the symmetric positive system in place; the answer replaces `right`. The matrix has
+/// nothing further than `ORDER` from its diagonal, and neither has its factor: only that band
+/// is gone through, which keeps the work in step with the length of the click.
 fn cholesky_solve(matrix: &mut [f64], right: &mut [f64], count: usize) -> bool {
     for i in 0..count {
-        for j in 0..=i {
+        let first = i.saturating_sub(ORDER);
+        for j in first..=i {
             let mut sum = matrix[i * count + j];
-            for k in 0..j {
+            for k in first..j {
                 sum -= matrix[i * count + k] * matrix[j * count + k];
             }
             if i == j {
@@ -278,14 +306,14 @@ fn cholesky_solve(matrix: &mut [f64], right: &mut [f64], count: usize) -> bool {
     }
     for i in 0..count {
         let mut sum = right[i];
-        for k in 0..i {
+        for k in i.saturating_sub(ORDER)..i {
             sum -= matrix[i * count + k] * right[k];
         }
         right[i] = sum / matrix[i * count + i];
     }
     for i in (0..count).rev() {
         let mut sum = right[i];
-        for k in i + 1..count {
+        for k in i + 1..count.min(i + ORDER + 1) {
             sum -= matrix[k * count + i] * right[k];
         }
         right[i] = sum / matrix[i * count + i];
@@ -352,6 +380,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_banded_solve_gives_what_the_full_one_would() {
+        // A system like the ones solved here, longer than the band, checked by putting the
+        // answer back into it.
+        let count = 150;
+        let row: Vec<f64> = (0..=ORDER)
+            .map(|lag| 0.9f64.powi(lag as i32) * (1.0 + lag as f64).recip())
+            .collect();
+        let at = |i: usize, j: usize| {
+            let lag = i.abs_diff(j);
+            if lag == 0 {
+                3.0
+            } else if lag <= ORDER {
+                row[lag]
+            } else {
+                0.0
+            }
+        };
+        let mut matrix: Vec<f64> = (0..count * count).map(|n| at(n / count, n % count)).collect();
+        let wanted: Vec<f64> = (0..count).map(|i| (i as f64 * 0.37).sin()).collect();
+        let mut right = wanted.clone();
+        assert!(cholesky_solve(&mut matrix, &mut right, count));
+        for (i, wanted) in wanted.iter().enumerate() {
+            let back: f64 = (0..count).map(|j| at(i, j) * right[j]).sum();
+            assert!((back - wanted).abs() < 1e-10, "{i}: {back} {wanted}");
+        }
+    }
+
+    #[test]
     fn it_only_delays_when_nothing_is_looked_for() {
         let signal = vowel(0.5, 140.0);
         let (out, clicks) = run(&signal, None);
@@ -370,6 +426,18 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f64, f64::max);
             assert!(clicks == 0 && change == 0.0, "{pitch} Hz: {clicks} clicks, {change}");
+        }
+    }
+
+    #[test]
+    fn the_pulses_of_a_creaky_voice_are_no_clicks() {
+        // Further apart than the window reaches back. The factor is the one of the default setting.
+        for pitch in [25.0, 30.0, 40.0, 50.0, 60.0] {
+            let signal = vowel(2.0, pitch);
+            let (_, clicks) = run(&signal, Some(3.75));
+            println!("{pitch} Hz: {clicks} clicks");
+            // The very first pulses have none before them to be told by.
+            assert!(clicks <= 2, "{pitch} Hz: {clicks} clicks");
         }
     }
 

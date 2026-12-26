@@ -38,6 +38,9 @@ follows was checked by measurement only.
 | "s" of 120 ms, 12 dB under the voice | Sibilance 6 dB | −5.4 dB on the "s", voice at 0.0 dB |
 | Thump at 60 Hz at the start of a phrase | Pops 12 dB | −9.1 dB at 60 Hz, voice at 0.0 dB; a low note hummed at 90 Hz: 0.0 dB |
 | Five clicks of 0.3 ms in a vowel | Clicks 50 % | five found, repaired to −23 dB; none on a clean vowel from 90 to 440 Hz |
+| Breathy consonant against a note, after a breath | default settings | 0.0 dB; a note right after a breath: its start at −0.1 dB |
+| Take cut sharp inside a note, or starting with an "s" | default settings | note at 0.0 dB |
+| One-sided take, then a faint sound (−45 dBFS) on the other side | Centre | centred from the first note on, also after five minutes of pause; each back in its place within 1.5 s |
 | Noisy gap between two phrases | Gaps 20 dB | −20.0 dB; starts and ends of phrases within 0.5 dB; a last consonant 100 to 300 ms after the note: less than 1.5 dB |
 | Playback started in the middle of a note | default settings | note at 0.0 dB (it is not taken for noise) |
 | Creaky voice, pulses at 25 to 60 Hz | Clicks 50 % | 2 false detections at most, at the very start |
@@ -58,9 +61,9 @@ In the order the sound goes through them. The title of each card is its switch.
 |---|---|---|
 | **Low cut** (off at first) | Frequency, 20 to 250 Hz | Cuts under the chosen frequency, at 12 dB per octave. |
 | **Clicks** | Sensitivity, 0 to 100 % | Tongue and lip smacks, up to 3 ms. They are found because a voice cannot make them, then drawn again from what surrounds them. Too high, and the attacks of consonants get softened. |
-| **Noise** | Reduction, 0 to 30 dB | The spectrum of the noise is learned all along between the notes. A band at the level of the noise is turned down by the chosen value; a band that exceeds it by 9 dB or more is not touched at all, so that nothing of the voice goes with the noise. It takes a second or two of pause to learn it. |
+| **Noise** | Reduction, 0 to 30 dB | The spectrum of the noise is learned all along between the notes. A band at the level of the noise is turned down by the chosen value; a band that exceeds it by 9 dB or more is not touched at all, so that nothing of the voice goes with the noise. It takes a pause to learn it: less than a second for a hiss, three for a hum. |
 | **Pops** | Reduction, 0 to 24 dB | When the bottom of the spectrum (under 120 Hz) jumps above its usual, outweighs the rest and falls back within 80 ms, it is turned down for as long as the blow lasts. A low note, whose bottom lasts, is not touched. Nothing is touched above 260 Hz. |
-| **Sibilance** | Reduction, 0 to 12 dB | A sound whose top (above 4 kHz) weighs more than its middle. Only the top is turned down, the more so as the sibilant is loud against the notes. |
+| **Sibilance** | Reduction, 0 to 12 dB | A sound whose top (above 4 kHz) weighs about as much as its middle or more (from 6 dB under it, fully at 4 dB above). Only the top is turned down, gradually from 3 kHz up, the more so as the sibilant is loud against the notes. |
 | **Breaths** | Reduction, 0 to 30 dB | A sound without pitch, at least 12 dB under the loud notes, that is not a sibilant and lasts at least 70 ms. If it lasts less than 130 ms and a note follows it at once, it is the consonant of that note: it is not touched. Turned down, not cut. |
 | **Gaps** (off at first) | Reduction, 0 to 60 dB | What is left near the background noise, more than 120 ms after the last note and 60 ms before the next. What stands 12 dB above the noise (a last consonant, for one) is not part of it, and neither are breaths: they keep their own setting. |
 
@@ -78,11 +81,14 @@ notices it and plays the channel that carries the take on both outputs, at the s
 mono track would. A note at the bottom of the display says so.
 
 - A channel is held to be empty when it stays 30 dB under the other while that one is sounding.
-  This is decided on the way in, so before the first note comes out, and it holds through the
-  pauses.
-- As soon as the other channel carries something (within 20 dB of the loudest the first has
-  been), each goes back to its place, in a 30 ms fade. A take that is on both sides, however
-  lopsided, is never touched.
+  This is decided on the way in, as a rule before the first note comes out; if the voice is only
+  just those 30 dB above, the start of the first note may come out on one side. It holds through
+  the pauses, however long.
+- When the other channel starts to carry something (ten times what it held when empty, and more
+  than the first could be leaking into it), each goes back to its place within a second and a
+  half, in a 30 ms fade. A sound that stays more than 30 dB under the voice while it sounds is
+  held to be a leak and stays covered.
+- A take that is on both sides within 30 dB of each other is never touched.
 - The channel that carries the take is not changed, and no gain is added. The voice sounds louder
   only because it comes out of both speakers.
 - Bypass keeps the centring, so that the comparison is made in the same place. To hear the track
@@ -98,7 +104,7 @@ rather than the stereo pair.
   click, orange for a pop, yellow for a sibilant, violet for a breath, grey for a gap. These are
   the colours of the cards.
 - At the very top, four rows of marks show the breaths, sibilants, pops and clicks recognised,
-  whether they are turned down or not.
+  whether they are turned down or not (clicks are only looked for while their part is on).
 - In each card: the reduction right now, and how many times the part found something in what is
   shown.
 
@@ -142,21 +148,32 @@ notes alone.
 
 ## Known limits
 
-- **Delay**: 6656 samples at 44.1 and 48 kHz (151 and 139 ms), twice that at 88.2 and 96 kHz,
-  four times at 176.4 and 192 kHz, which is always 139 or 151 ms. It never changes while playing.
-  Épure is therefore not for headphone monitoring while recording.
-- **The noise is learned by listening**: at the start, the first second or two without a note are
-  used to learn it, and the noise is not turned down yet during that time. On a take without any
-  pause, it is never learned.
-- **A breath hardly louder than the background noise** (less than 4 dB above) is not recognised
+- **Delay**: 6656 samples at 48 kHz (139 ms) and 6400 at 44.1 kHz (145 ms); twice that at 96 and
+  88.2 kHz, four times at 192 and 176.4 kHz, which is always 139 or 145 ms. It never changes
+  while playing. Épure is therefore not for headphone monitoring while recording.
+- **The noise is learned by listening**, from what stays near the quietest level of the last
+  seconds: a hiss in about a second of pause, a hum (periodic, as a note is) in three seconds,
+  during which it is shown as voice. A noise that rises at once and stays takes some fifteen
+  seconds to be taken up. On a take without any pause, nothing is learned.
+- **On the real test takes**, for 12 dB asked, the quietest tenth of the take goes down by 4 to
+  8 dB: the floor of a room moves, and only the bands at the level of the learned noise get the
+  whole reduction.
+- **Épure is made for a voice alone.** On an instrument that never stops (a strummed guitar), its
+  quietest moments are taken for the noise, its short low notes for pops and the ends of its
+  notes for breaths: measured on a guitar take, what is removed comes at times within 3 dB of
+  the sound.
+- **A breath hardly louder than the background noise** (less than 4 dB above the learned noise,
+  or 6 dB above the quietest level) is not recognised
   as one; the Noise part turns it down.
 - **A breathy consonant** ("h", a dull "f") of more than 70 ms away from a note, or of more than
   130 ms right against a note, may be taken for a breath. So may a whispered voice.
 - **The start of a breath** is only turned down once the breath is recognised: about the first
-  50 milliseconds stay as they are, and a breath shorter than 130 ms is only turned down towards
-  its end.
+  50 milliseconds stay as they are (with the Gaps on, they are turned down as a gap is), and a
+  breath shorter than 130 ms is only turned down towards its end. A breath is let go of 40 ms
+  before the note that follows it, so that the note starts whole.
 - **Pops**: a low blow that lasts more than 80 ms, or that a low note follows without the bottom
-  falling back, is not turned down.
+  falling back, is not turned down. The other way round, a very short low syllable (under 80 ms,
+  around 100 Hz, nearly all of it in its fundamental) is taken for a pop.
 - **A take that starts in the middle of a note held for more than 3 s** without the least
   silence: the note ends up taken for a hum, until the first pause.
 - **A periodic sound in the gaps** (headphone spill, a neighbouring instrument) counts as a note:
@@ -165,7 +182,8 @@ notes alone.
   voice. The ones that are heard are mostly between the words, where they are found. A click that
   follows a louder one within 60 ms may be missed: that is the price of leaving a creaky voice
   alone.
-- **Stereo**: both channels get the same gains, worked out from their sum. When the host
+- **Stereo**: both channels get the same gains, worked out from their sum; only the clicks are
+  repaired channel by channel. When the host
   resets the plugin (as it may when playback starts again), the centring of a one-sided take is
   decided again at the first note.
 - **Processor use**: 1.6 % of a core in stereo at 48 kHz on the development machine.

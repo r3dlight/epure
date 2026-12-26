@@ -6,8 +6,8 @@
 use crate::clean::Column;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Columns kept: more than 20 s at the fastest step.
-pub const LENGTH: usize = 4096;
+/// Columns kept: 20 s at every usual rate, where the step is between 2.7 and 5.8 ms.
+pub const LENGTH: usize = 8192;
 
 pub struct Scope {
     columns: Vec<[AtomicU32; 4]>,

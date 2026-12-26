@@ -156,14 +156,18 @@ const GAP_UNDER_DB: f64 = 12.0;
 
 /// Level of the loud notes: how fast it comes down, in decibels per second.
 const VOICE_FALL_DB_PER_SECOND: f64 = 2.0;
-/// The quietest level heard: how fast it comes up.
-const QUIET_RISE_DB_PER_SECOND: f64 = 0.5;
+/// The quietest level heard is the quietest of this long at least, and of twice that at most.
+const QUIET_WINDOW_SECONDS: f64 = 8.0;
 /// A level is on the quietest when this close to it, and a periodic sound has to stay there
 /// this long to be a hum.
-const QUIET_NEAR_DB: f64 = 3.0;
+const QUIET_NEAR_DB: f64 = 6.0;
+/// Time the level is evened out over before its quietest is taken, and how far above that
+/// quietest something must have been heard for it to be a floor at once.
+const QUIET_EVEN_SECONDS: f64 = 0.1;
+const QUIET_CONTRAST_DB: f64 = 15.0;
 const QUIET_SETTLED_SECONDS: f64 = 3.0;
-/// Periodic sound counts as a note only this far above the quietest level, so that a hum is
-/// learned as the noise it is.
+/// What stands this far above the quietest level is no part of the noise; what sits within it
+/// is, a hum included.
 const NOTE_ABOVE_QUIET_DB: f64 = 10.0;
 
 /// The noise follower, with its constants for a frame every 8 ms as published.
@@ -174,9 +178,9 @@ const NOISE_SMOOTHING: f64 = 0.95;
 const PRESENCE_RATIO: f32 = 5.0;
 const MINIMUM_SECONDS: f64 = 1.5;
 /// A channel carries the take alone when the other holds less than a thousandth of its power
-/// (30 dB under), and stops doing so when the other comes back within 20 dB.
+/// (30 dB under), and stops doing so when the other holds ten times what it held when empty.
 const LONE_FROM: f64 = 1e-3;
-const LONE_UNTIL: f64 = 1e-2;
+const LONE_UNTIL: f64 = 10.0;
 /// Time over which the two channels are weighed, time for which the loudest is remembered, and
 /// the time the move to the centre takes.
 const SIDE_SECONDS: f64 = 1.0;
@@ -195,7 +199,9 @@ const DECISION_DIRECTED: f32 = 0.98;
 const WARM_UP_FRAMES: usize = 12;
 
 /// Time constants of the gains, in seconds: (towards less, towards more).
-const BREATH_TIMES: (f64, f64) = (0.012, 0.03);
+const BREATH_TIMES: (f64, f64) = (0.012, 0.012);
+/// A breath is let go of this long before a note.
+const BREATH_RELEASE_SECONDS: f64 = 0.04;
 const GAP_TIMES: (f64, f64) = (0.05, 0.008);
 const SIBILANT_RELEASE: f64 = 0.025;
 const POP_RELEASE: f64 = 0.04;
@@ -326,6 +332,9 @@ pub struct Cleaner {
     side_step: [f64; 2],
     side_power: [f64; 2],
     side_loudest: f64,
+    /// What the empty side held when it was found empty, and for how many steps it has been.
+    side_empty: f64,
+    side_age: usize,
     /// The channel that carries the take while the other carries nothing.
     lone: Option<usize>,
     /// The channel played on both sides, and how far the move there has gone.
@@ -392,6 +401,10 @@ pub struct Cleaner {
     quiet_db: f64,
     /// Frames the quietest level has been sat on.
     quiet_steady: usize,
+    quiet_candidate: f64,
+    even_db: f64,
+    loud_db: f64,
+    quiet_since: usize,
     usual_bottom_db: f64,
     /// Frames the pop being turned down has lasted.
     pop_run: usize,
@@ -493,6 +506,8 @@ impl Cleaner {
             side_step: [0.0; 2],
             side_power: [0.0; 2],
             side_loudest: 0.0,
+            side_empty: 0.0,
+            side_age: 0,
             lone: None,
             centred_from: 0,
             centring: 0.0,
@@ -549,6 +564,10 @@ impl Cleaner {
             voice_db: f64::NAN,
             quiet_db: f64::NAN,
             quiet_steady: 0,
+            quiet_candidate: f64::NAN,
+            even_db: f64::NAN,
+            loud_db: f64::NAN,
+            quiet_since: 0,
             usual_bottom_db: FLOOR_DB,
             pop_run: 0,
             opposed: false,
@@ -597,6 +616,8 @@ impl Cleaner {
         self.side_step = [0.0; 2];
         self.side_power = [0.0; 2];
         self.side_loudest = 0.0;
+        self.side_empty = 0.0;
+        self.side_age = 0;
         self.lone = None;
         self.centred_from = 0;
         self.centring = 0.0;
@@ -625,6 +646,10 @@ impl Cleaner {
         self.voice_db = f64::NAN;
         self.quiet_db = f64::NAN;
         self.quiet_steady = 0;
+        self.quiet_candidate = f64::NAN;
+        self.even_db = f64::NAN;
+        self.loud_db = f64::NAN;
+        self.quiet_since = 0;
         self.usual_bottom_db = FLOOR_DB;
         self.pop_run = 0;
         self.opposed = false;
@@ -735,6 +760,9 @@ impl Cleaner {
     /// against the loudest the other has lately been, so that a pause or a soft passage, where
     /// each channel is down to its own noise, changes nothing.
     fn weigh_the_sides(&mut self) {
+        if self.channels.len() != 2 {
+            return;
+        }
         let share = 1.0 - (-(self.step as f64) / (SIDE_SECONDS * self.sample_rate)).exp();
         // Two channels that are each other's opposite add up to nothing: the pitch is then read
         // in their difference.
@@ -760,16 +788,31 @@ impl Cleaner {
         if self.side_loudest < 1e-12 {
             return;
         }
-        // It starts while the loud side is sounding and the other is not: in a pause both are down
-        // to their noise, which tells nothing. It ends when the other side is heard at last.
-        let sounding = self.side_power[loud] > SIDE_SOUNDING * self.side_loudest;
         match self.lone {
-            None if sounding && self.side_power[faint] < LONE_FROM * self.side_power[loud] => self.lone = Some(loud),
-            Some(_) if self.side_power[faint] > LONE_UNTIL * self.side_loudest => {
-                self.lone = None;
-                self.side_loudest = self.side_power[0].max(self.side_power[1]);
+            // It starts while the loud side is sounding and the other is not: in a pause both
+            // are down to their noise, which tells nothing.
+            None => {
+                let sounding = self.side_power[loud] > SIDE_SOUNDING * self.side_loudest;
+                if sounding && self.side_power[faint] < LONE_FROM * self.side_power[loud] {
+                    self.lone = Some(loud);
+                    self.side_empty = self.side_power[faint];
+                    self.side_age = 0;
+                }
             }
-            _ => {}
+            Some(_) => {
+                // What the empty side holds is known once it has been weighed for a while.
+                self.side_age = self.side_age.saturating_add(1);
+                if (self.side_age * self.step) as f64 <= SIDE_SECONDS * self.sample_rate {
+                    self.side_empty = self.side_empty.max(self.side_power[faint]);
+                }
+                // It ends when that side holds plainly more than it did, and more than what the
+                // other could be leaking into it: something is being played there.
+                let more = self.side_power[faint] > LONE_UNTIL * self.side_empty.max(1e-12);
+                if more && self.side_power[faint] > LONE_FROM * self.side_power[loud] {
+                    self.lone = None;
+                    self.side_loudest = self.side_power[0].max(self.side_power[1]);
+                }
+            }
         }
     }
 
@@ -892,40 +935,59 @@ impl Cleaner {
 
         // The quietest level heard lately: a steady hum sits on it, a note stands well above.
         // The silence of a stopped transport, or of the first frames, is not a level heard.
-        let heard = level_db > SILENCE_DB && index >= OVERLAP as u64;
+        // The first frames are partly made of the nothing that was there before the sound.
+        let whole = (OVERLAP + Declicker::latency(self.scale).div_ceil(self.step) + 1) as u64;
+        let heard = level_db > SILENCE_DB && index >= whole;
         if heard {
-            // That level is a floor once something without pitch has sat on it, or once a
-            // periodic sound has stayed on it for seconds, as a hum does and a note does not.
-            // Until then it may be the note a take starts in the middle of, and tells nothing.
-            let settled = (QUIET_SETTLED_SECONDS / step_seconds).round() as usize;
-            let on_it = self.quiet_db.is_nan() || level_db < self.quiet_db + QUIET_NEAR_DB;
-            if self.quiet_db.is_nan() || level_db < self.quiet_db - QUIET_NEAR_DB {
+            // The level is evened out first: the noise of a room goes up and down by several
+            // decibels from one frame to the next, and its lowest frame is no floor to stand on.
+            let even = pole(QUIET_EVEN_SECONDS, step_seconds);
+            self.even_db = if self.even_db.is_nan() {
+                level_db
+            } else {
+                self.even_db + even * (level_db - self.even_db)
+            };
+            // The quietest of the last seconds, kept the way the noise follower keeps its minimum:
+            // an odd moment far under everything else is forgotten in its turn.
+            let before = self.quiet_db;
+            self.quiet_since += 1;
+            if self.quiet_db.is_nan() {
+                (self.quiet_db, self.quiet_candidate, self.quiet_since) = (self.even_db, self.even_db, 0);
+            } else if self.quiet_since as f64 * step_seconds >= QUIET_WINDOW_SECONDS {
+                self.quiet_db = self.quiet_candidate.min(self.even_db);
+                self.quiet_candidate = self.even_db;
+                self.quiet_since = 0;
+            } else {
+                self.quiet_db = self.quiet_db.min(self.even_db);
+                self.quiet_candidate = self.quiet_candidate.min(self.even_db);
+            }
+            // The loudest lately: up at once, down slowly.
+            self.loud_db = if self.loud_db.is_nan() || self.even_db > self.loud_db {
+                self.even_db
+            } else {
+                self.loud_db - VOICE_FALL_DB_PER_SECOND * step_seconds
+            };
+            if before.is_nan() || (self.quiet_db - before).abs() > QUIET_NEAR_DB {
                 self.quiet_steady = 0;
             }
-            if self.quiet_db.is_nan() || level_db < self.quiet_db {
-                self.quiet_db = level_db;
-            } else {
-                self.quiet_db += QUIET_RISE_DB_PER_SECOND * step_seconds;
-            }
-            if on_it {
-                self.quiet_steady = if voicing < VOICED {
-                    settled
-                } else {
-                    (self.quiet_steady + 1).min(settled)
-                };
+            if self.even_db < self.quiet_db + QUIET_NEAR_DB {
+                // Without pitch it is settled ten times sooner: long enough not to be an "s".
+                let weight = if voicing < VOICED { 10 } else { 1 };
+                self.quiet_steady = (self.quiet_steady + weight).min(usize::MAX / 2);
             }
         }
+        // That level is a floor once something far louder has been heard above it, once something
+        // without pitch has sat on it for a moment, or once a periodic sound has stayed on it for
+        // seconds, as a hum does and a note does not. Until then it may be the note a take starts
+        // in the middle of, and tells nothing.
         let settled = (QUIET_SETTLED_SECONDS / step_seconds).round() as usize;
-        let quiet_db = if self.quiet_steady >= settled {
-            self.quiet_db
-        } else {
-            FLOOR_DB
-        };
-        let note = voicing >= VOICED && level_db > quiet_db + NOTE_ABOVE_QUIET_DB;
-
-        // Nothing is learned from a note, nor from that silence, which the noise would then
+        let floor_known = self.quiet_steady >= settled || self.loud_db > self.quiet_db + QUIET_CONTRAST_DB;
+        let quiet_db = if floor_known { self.quiet_db } else { FLOOR_DB };
+        // The noise is learned from what sits near that floor and from nothing else: not from a
+        // note, not from a consonant, a breath or a chord, whose spectrum would then be held
+        // against the notes; nor from the silence of a stopped transport, which the noise would
         // not be allowed to exceed for seconds.
-        if !note && heard {
+        if heard && level_db <= quiet_db + NOTE_ABOVE_QUIET_DB {
             self.learn(slot);
         }
         let noise: f64 = self.noise[self.level_bins.0..self.level_bins.1]
@@ -1036,6 +1098,7 @@ impl Cleaner {
             self.breath_holes += 1;
             if self.breath_holes > BREATH_HOLES {
                 self.breath_run = 0;
+                self.breath_holes = 0;
             }
         }
         let mut ahead = 0;
@@ -1065,18 +1128,26 @@ impl Cleaner {
         let alone = ended
             && last + after <= known
             && !(last + 1..=last + after)
-                .any(|i| at(i).voiced() && at(i).level_db > this.level_db + BREATH_NOTE_ABOVE_DB);
+                .any(|i| at(i).voiced() && at(i).level_db > at(last).level_db + BREATH_NOTE_ABOVE_DB);
         let long_enough = (BREATH_SECONDS / step_seconds).round() as usize;
         let plainly = (BREATH_PLAIN_SECONDS / step_seconds).round() as usize;
         let length = self.breath_run + self.breath_holes + ahead;
-        let breath =
-            self.breath_run > 0 && (breathy || ahead > 0) && (length >= plainly || (alone && length >= long_enough));
+        // A frame with a pitch inside it is bridged, not turned down.
+        let inside = self.breath_run > 0 && (breathy || (ahead > 0 && !this.voiced()));
+        let breath = inside && (length >= plainly || (alone && length >= long_enough));
+        // Before it is known for a breath it is already known for no short consonant.
+        let likely = inside && length >= long_enough;
+        // And it lets go before the note that follows it, not on it.
+        let release = (BREATH_RELEASE_SECONDS / step_seconds).round() as u64;
+        let note_next = (index + 1..=known.min(index + release))
+            .any(|i| at(i).voiced() && at(i).level_db > this.level_db + BREATH_NOTE_ABOVE_DB);
+        let breath_down = breath && !note_next;
 
         // A gap: no note for a while, none about to come, and not a breath.
         // Whatever stands well above the noise is something sung or said, a last consonant after
         // a closure for one: only what is left near the noise is a gap.
         let something = |f: &Features| f.vocal() || (f.sounds() && f.level_db > f.noise_db + GAP_UNDER_DB);
-        if this.vocal() || (something(&this) && !breath) {
+        if this.vocal() || (something(&this) && !likely) {
             self.since_vocal = 0;
         } else {
             self.since_vocal = self.since_vocal.saturating_add(1);
@@ -1123,7 +1194,7 @@ impl Cleaner {
         let on = !settings.bypass;
         follow(
             &mut self.breath_gain_db,
-            if breath && on { -settings.breath_db } else { 0.0 },
+            if breath_down && on { -settings.breath_db } else { 0.0 },
             BREATH_TIMES.0,
             BREATH_TIMES.1,
         );
@@ -1434,11 +1505,13 @@ mod tests {
 
     #[test]
     fn the_noise_between_the_phrases_goes_down_and_the_voice_stays() {
+        // A hum is periodic, as a note is: it takes three seconds of it alone to be told from one.
+        const LEAD: f64 = 3.5;
         for (name, noise) in [
-            ("hiss", Noise(7).white(6.0, -55.0)),
+            ("hiss", Noise(7).white(LEAD + 6.0, -55.0)),
             (
                 "hum",
-                (0..(6.0 * RATE) as usize)
+                (0..((LEAD + 6.0) * RATE) as usize)
                     .map(|n| {
                         (1..8)
                             .map(|h| 0.002 / h as f64 * (TAU * 100.0 * h as f64 * n as f64 / RATE).sin())
@@ -1447,7 +1520,8 @@ mod tests {
                     .collect(),
             ),
         ] {
-            let voice = phrases();
+            let mut voice = silence(LEAD);
+            voice.extend(phrases());
             let mut signal = voice.clone();
             add(&mut signal, &noise);
             let (out, _) = clean(
@@ -1457,9 +1531,9 @@ mod tests {
                     ..off()
                 },
             );
-            let gap = (2.9, 3.4);
+            let gap = (LEAD + 2.9, LEAD + 3.4);
             let taken = rms_db(&out[range(gap)]) - rms_db(&signal[range(gap)]);
-            let phrase = (3.6, 4.9);
+            let phrase = (LEAD + 3.6, LEAD + 4.9);
             let kept = rms_db(&out[range(phrase)]) - rms_db(&signal[range(phrase)]);
             // What is left of the noise under the voice: the output less the voice alone.
             let left: Vec<f64> = out[range(phrase)]
@@ -1538,6 +1612,115 @@ mod tests {
             let voiced = kinds(&columns, (0.3, 2.3), kind::VOICE);
             println!("started inside a note, gaps {gap_db}: {change:.2} dB, voiced {voiced:.2}");
             assert!(change.abs() < 0.1 && voiced > 0.95, "{change} {voiced}");
+        }
+    }
+
+    #[test]
+    fn a_take_cut_inside_a_note_or_starting_on_a_consonant_keeps_its_voice() {
+        // Cut without any fade, at several places of the period.
+        for cut in [0.5, 0.5013, 0.7313] {
+            let whole = vowel(3.0, 180.0);
+            let mut signal = whole[(cut * RATE) as usize..].to_vec();
+            signal.extend(silence(1.0));
+            let seconds = signal.len() as f64 / RATE;
+            add(&mut signal, &Noise(43).white(seconds, -70.0));
+            let (out, columns) = clean(&signal, &Settings::default());
+            let change = rms_db(&out[range((0.3, 2.0))]) - rms_db(&signal[range((0.3, 2.0))]);
+            let voiced = kinds(&columns, (0.3, 2.0), kind::VOICE);
+            println!("cut at {cut} s: {change:.2} dB, voiced {voiced:.2}");
+            assert!(change.abs() < 0.1 && voiced > 0.95, "{cut}: {change} {voiced}");
+        }
+        // An "s" at the very start, then the note: its top is not held against the note's.
+        let mut noise = Noise(45);
+        let mut signal = noise.band(0.12, -30.0, 5_000.0, 11_000.0);
+        signal.extend(vowel(2.5, 200.0));
+        signal.extend(silence(0.5));
+        let seconds = signal.len() as f64 / RATE;
+        add(&mut signal, &noise.white(seconds, -70.0));
+        let (out, _) = clean(
+            &signal,
+            &Settings {
+                sibilance_db: 0.0,
+                ..Settings::default()
+            },
+        );
+        // The top of the note is weighed by its second difference.
+        let top = |x: &[f64]| -> f64 {
+            let d: Vec<f64> = x.windows(3).map(|w| w[2] - 2.0 * w[1] + w[0]).collect();
+            rms_db(&d)
+        };
+        let note = (0.4, 2.4);
+        let change = top(&out[range(note)]) - top(&signal[range(note)]);
+        println!("after an \"s\" at the start: top of the note {change:.2} dB");
+        assert!(change.abs() < 0.5, "{change}");
+    }
+
+    #[test]
+    fn a_breath_before_does_not_change_what_a_consonant_is() {
+        for seconds in [0.04, 0.1, 0.12] {
+            let mut noise = Noise(47);
+            let mut signal = phrases();
+            signal.extend(vowel(1.0, 200.0));
+            signal.extend(silence(0.5));
+            let length = signal.len() as f64 / RATE;
+            add(&mut signal, &noise.white(length, -80.0));
+            // An ordinary breath before the second phrase, a consonant against the third (6 s).
+            add(&mut signal[range((3.0, 3.3))], &noise.band(0.3, -45.0, 500.0, 3_000.0));
+            let place = (6.0 - seconds, 6.0);
+            add(&mut signal[range(place)], &noise.band(seconds, -40.0, 500.0, 3_000.0));
+            let (out, _) = clean(&signal, &Settings::default());
+            let kept = rms_db(&out[range(place)]) - rms_db(&signal[range(place)]);
+            println!(
+                "consonant of {:.0} ms after an earlier breath: {kept:.2} dB",
+                seconds * 1e3
+            );
+            assert!(kept.abs() < 0.5, "{seconds}: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_note_right_after_a_breath_starts_whole() {
+        for before in [0.0, 0.02, 0.05] {
+            let mut noise = Noise(49);
+            let mut signal = phrases();
+            add(&mut signal, &noise.white(6.0, -80.0));
+            // The second phrase starts at 3.5 s.
+            let place = (3.2 - before, 3.5 - before);
+            add(&mut signal[range(place)], &noise.band(0.3, -45.0, 500.0, 3_000.0));
+            let (out, _) = clean(&signal, &Settings::default());
+            let start = (3.5, 3.52);
+            let change = rms_db(&out[range(start)]) - rms_db(&signal[range(start)]);
+            let middle = (place.0 + 0.08, place.1 - 0.08);
+            let taken = rms_db(&out[range(middle)]) - rms_db(&signal[range(middle)]);
+            println!(
+                "breath ending {:.0} ms before the note: start of the note {change:.2} dB, breath {taken:.1} dB",
+                before * 1e3
+            );
+            assert!(change.abs() < 1.0 && taken < -9.0, "{before}: {change} {taken}");
+        }
+    }
+
+    #[test]
+    fn with_the_gaps_on_the_start_of_a_breath_does_not_stand_out() {
+        let mut noise = Noise(51);
+        let mut signal = phrases();
+        add(&mut signal, &noise.white(6.0, -70.0));
+        add(
+            &mut signal[range((2.95, 3.25))],
+            &noise.band(0.3, -45.0, 500.0, 3_000.0),
+        );
+        let (out, _) = clean(
+            &signal,
+            &Settings {
+                gap_db: 20.0,
+                ..Settings::default()
+            },
+        );
+        for from in [2.97, 2.98, 2.99, 3.0] {
+            let slice = (from, from + 0.01);
+            let change = rms_db(&out[range(slice)]) - rms_db(&signal[range(slice)]);
+            println!("breath with the gaps on, at {from} s: {change:.1} dB");
+            assert!(change < -9.0, "{from}: {change}");
         }
     }
 
@@ -1877,6 +2060,54 @@ mod tests {
         assert!(left[first_note..] == right[first_note..]);
         // Switched off, the empty side stays what it was.
         assert!(plain_left[first_note..] != plain_right[first_note..]);
+    }
+
+    #[test]
+    fn one_channel_alone_is_no_one_sided_take() {
+        let mut cleaner = Cleaner::new(RATE, 1);
+        let mut buffer: Vec<f32> = phrases().iter().map(|s| *s as f32).collect();
+        cleaner.process(&Settings::default(), &mut [&mut buffer], |_| {});
+        assert_eq!(cleaner.lone(), None);
+    }
+
+    #[test]
+    fn something_faint_on_the_empty_side_gets_its_side_back_and_a_long_pause_changes_nothing() {
+        // Voice on the right, the left digitally silent, then a faint sound of its own there.
+        for level_db in [-30.0, -45.0] {
+            let mut cleaner = Cleaner::new(RATE, 2);
+            let mut right: Vec<f32> = phrases().iter().chain(&phrases()).map(|s| *s as f32).collect();
+            let mut left = vec![0.0f32; right.len()];
+            let other = Noise(53).band(5.0, level_db, 300.0, 3_000.0);
+            for (l, o) in left[(6.5 * RATE) as usize..].iter_mut().zip(&other) {
+                *l = *o as f32;
+            }
+            let half = (6.0 * RATE) as usize;
+            let bypass = Settings {
+                bypass: true,
+                ..Settings::default()
+            };
+            cleaner.process(&bypass, &mut [&mut left[..half], &mut right[..half]], |_| {});
+            assert_eq!(cleaner.lone(), Some(1));
+            let until = (8.0 * RATE) as usize;
+            cleaner.process(&bypass, &mut [&mut left[half..until], &mut right[half..until]], |_| {});
+            assert_eq!(cleaner.lone(), None, "{level_db}");
+        }
+        // Five minutes of pause, each side with its own noise: still centred.
+        let mut cleaner = Cleaner::new(RATE, 2);
+        let [mut left, mut right] = one_sided();
+        let settings = Settings {
+            bypass: true,
+            ..Settings::default()
+        };
+        cleaner.process(&settings, &mut [&mut left, &mut right], |_| {});
+        assert_eq!(cleaner.lone(), Some(1));
+        let (mut a, mut b) = (Noise(55), Noise(56));
+        for _ in 0..300 {
+            let mut left: Vec<f32> = a.white(1.0, -70.0).iter().map(|s| *s as f32).collect();
+            let mut right: Vec<f32> = b.white(1.0, -62.0).iter().map(|s| *s as f32).collect();
+            cleaner.process(&settings, &mut [&mut left, &mut right], |_| {});
+        }
+        assert_eq!(cleaner.lone(), Some(1));
     }
 
     #[test]

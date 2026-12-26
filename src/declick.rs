@@ -201,8 +201,7 @@ impl Declicker {
                 look += 1;
             }
             let end = (end + self.after).min(size - ORDER);
-            if end - start <= self.longest {
-                self.interpolate(start, end, &predictor);
+            if end - start <= self.longest && self.interpolate(start, end, &predictor) {
                 self.clicks += 1;
             }
             n = end;
@@ -212,7 +211,7 @@ impl Declicker {
 
     /// Draws `start..end` again so that the predictor is wrong as little as possible from
     /// `start` to `ORDER` samples past `end`: the least-squares interpolation of the book.
-    fn interpolate(&mut self, start: usize, end: usize, predictor: &[f64; ORDER]) {
+    fn interpolate(&mut self, start: usize, end: usize, predictor: &[f64; ORDER]) -> bool {
         let count = end - start;
         let mut full = [0.0f64; ORDER + 1];
         full[0] = 1.0;
@@ -246,7 +245,8 @@ impl Declicker {
                 self.matrix[i * count + j] = if lag <= ORDER { self_correlation[lag] } else { 0.0 };
             }
         }
-        if cholesky_solve(&mut self.matrix[..count * count], &mut self.right[..count], count) {
+        let solved = cholesky_solve(&mut self.matrix[..count * count], &mut self.right[..count], count);
+        if solved {
             self.buffer[start..end].copy_from_slice(&self.right[..count]);
         } else {
             self.buffer[start..end].copy_from_slice(&self.windowed[..count]);
@@ -255,6 +255,7 @@ impl Declicker {
         for e in &mut self.error[start..end + ORDER] {
             *e = 0.0;
         }
+        solved
     }
 }
 
@@ -419,7 +420,7 @@ pub(crate) mod tests {
     fn a_clean_vowel_is_left_alone() {
         for pitch in [90.0, 140.0, 220.0, 440.0] {
             let signal = vowel(1.0, pitch);
-            let (out, clicks) = run(&signal, Some(4.0));
+            let (out, clicks) = run(&signal, Some(3.75));
             let change = out
                 .iter()
                 .zip(&signal)
@@ -452,7 +453,7 @@ pub(crate) mod tests {
                 signal[place + k] += 0.03 * (-(k as f64) / 4.0).exp() * if k % 2 == 0 { 1.0 } else { -1.0 };
             }
         }
-        let (out, clicks) = run(&signal, Some(4.0));
+        let (out, clicks) = run(&signal, Some(3.75));
         assert_eq!(clicks, 5);
         let before: f64 = signal.iter().zip(&clean).map(|(a, b)| (a - b) * (a - b)).sum();
         let after: f64 = out.iter().zip(&clean).map(|(a, b)| (a - b) * (a - b)).sum();

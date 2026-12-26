@@ -6,9 +6,9 @@
 //! a hiss that lasts is a breath, a hiss that turns into a note is a consonant.
 //!
 //! - **Noise** is what stays when nobody sings. Its spectrum is followed in the frames that are not
-//!   voiced (minima-controlled recursive averaging, Cohen and Berdugo 2002) and each band is turned
-//!   down by what the noise weighs in it (Wiener gain on the decision-directed estimate of Ephraim
-//!   and Malah 1984), never by more than asked.
+//!   voiced (minima-controlled recursive averaging, Cohen and Berdugo 2002). A band at the level
+//!   of the noise is turned down by what was asked, a band that stands clear of it is not touched
+//!   (the ratio of the two is the decision-directed estimate of Ephraim and Malah 1984).
 //! - **Breaths** are stretches without pitch, well under the level of the voice, that are not
 //!   sibilants and last.
 //! - **Sibilants** have more energy above 4 kHz than under; only that part is turned down.
@@ -154,6 +154,9 @@ const PRESENCE_SMOOTHING: f64 = 0.2;
 const NOISE_SMOOTHING: f64 = 0.95;
 const PRESENCE_RATIO: f32 = 5.0;
 const MINIMUM_SECONDS: f64 = 1.5;
+/// Signal against noise, in decibels, under which a band gets the whole reduction and above
+/// which it gets none.
+const CLEAR_OF_NOISE_DB: (f32, f32) = (-3.0, 9.0);
 /// Weight of the last frame in the decision-directed estimate.
 const DECISION_DIRECTED: f32 = 0.98;
 /// Frames the noise follower takes to settle before it trusts its minimum.
@@ -934,8 +937,11 @@ impl Cleaner {
             follow(&mut self.pop_gain_db, pop_target, POP_RELEASE, POP_RELEASE);
         }
 
-        // The noise: each band by what the noise weighs in it.
+        // The noise. A band that stands clear of it is left exactly as it is: nothing of the voice
+        // may go with the noise. A band at the level of the noise is turned down by all that was
+        // asked, and the gain opens smoothly between the two.
         let floor = 10f32.powf(-(settings.noise_db as f32) / 20.0);
+        let ahead = &self.powers[((index + 2) % slots) as usize];
         let denoise = on && settings.noise_db > 0.0 && self.learned;
         let mut taken = 0.0f64;
         let mut weight = 0.0f64;
@@ -943,9 +949,16 @@ impl Cleaner {
             let gain = if denoise && self.noise[k] > 1e-20 {
                 let after = self.powers[slot][k] / self.noise[k];
                 let before = DECISION_DIRECTED * self.prior[k] + (1.0 - DECISION_DIRECTED) * (after - 1.0).max(0.0);
-                let gain = (before / (1.0 + before)).max(floor);
-                self.prior[k] = gain * gain * after;
-                gain
+                let wiener = (before / (1.0 + before)).max(floor);
+                self.prior[k] = wiener * wiener * after;
+                // That estimate is slow to believe a sound that starts. What is still there two
+                // steps later is no spike of the noise: it is believed at once.
+                let lasting = 0.5 * (after.min(ahead[k] / self.noise[k]) - 1.0);
+                let over_db = 10.0 * before.max(lasting).max(1e-6).log10();
+                let open =
+                    smooth_step(((over_db - CLEAR_OF_NOISE_DB.0) / (CLEAR_OF_NOISE_DB.1 - CLEAR_OF_NOISE_DB.0)) as f64)
+                        as f32;
+                floor.powf(1.0 - open)
             } else {
                 self.prior[k] = 0.0;
                 1.0
@@ -1232,6 +1245,17 @@ mod tests {
                 .map(|(a, b)| a - b)
                 .collect();
             let under = rms_db(&left) - rms_db(&noise[range(phrase)]);
+            // How much of the voice went with the noise: what was removed, set against the voice.
+            let removed: Vec<f64> = out[range(phrase)]
+                .iter()
+                .zip(&signal[range(phrase)])
+                .map(|(a, b)| b - a)
+                .collect();
+            let along: f64 = removed.iter().zip(&voice[range(phrase)]).map(|(r, v)| r * v).sum();
+            let voice_power: f64 = voice[range(phrase)].iter().map(|v| v * v).sum();
+            let gone = 20.0 * (along.abs() / voice_power).max(1e-9).log10();
+            println!("{name}: voice gone with the noise {gone:.1} dB");
+            assert!(gone < -55.0, "{name}: {gone}");
             println!("{name}: {taken:.1} dB in the gap, voice {kept:.2} dB, noise under the voice {under:.1} dB");
             assert!((-12.5..-10.0).contains(&taken), "{name}: {taken}");
             assert!(kept.abs() < 0.3, "{name}: {kept}");

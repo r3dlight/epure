@@ -32,7 +32,7 @@ follows was checked by measurement only.
 
 | Measured on built signals | Setting | Result |
 |---|---|---|
-| Hiss at −55 dBFS between two phrases | Noise 12 dB | −12.0 dB in the gap, −7 dB under the voice, voice at 0.0 dB |
+| Hiss at −55 dBFS between two phrases | Noise 12 dB | −11.9 dB in the gap, −7 dB under the voice, voice at 0.0 dB |
 | Hum (100 Hz and harmonics) | Noise 12 dB | −12.0 dB in the gap, voice at 0.0 dB |
 | Breath of 300 ms, 30 dB under the voice | Breaths 12 dB | −12.0 dB; a 40 ms consonant right against a note: 0.0 dB |
 | "s" of 120 ms, 12 dB under the voice | Sibilance 6 dB | −5.4 dB on the "s", voice at 0.0 dB |
@@ -56,7 +56,7 @@ In the order the sound goes through them. The title of each card is its switch.
 |---|---|---|
 | **Low cut** (off at first) | Frequency, 20 to 250 Hz | Cuts under the chosen frequency, at 12 dB per octave. |
 | **Clicks** | Sensitivity, 0 to 100 % | Tongue and lip smacks, up to 3 ms. They are found because a voice cannot make them, then drawn again from what surrounds them. Too high, and the attacks of consonants get softened. |
-| **Noise** | Reduction, 0 to 30 dB | The spectrum of the noise is learned all along between the notes; each band is turned down by what the noise weighs in it, never by more than the chosen value. It takes a second or two of pause to learn it. |
+| **Noise** | Reduction, 0 to 30 dB | The spectrum of the noise is learned all along between the notes. A band at the level of the noise is turned down by the chosen value; a band that exceeds it by 9 dB or more is not touched at all, so that nothing of the voice goes with the noise. It takes a second or two of pause to learn it. |
 | **Pops** | Reduction, 0 to 24 dB | When the bottom of the spectrum (under 120 Hz) jumps above its usual and outweighs the rest, it is turned down for as long as the blow lasts. Nothing is touched above 260 Hz. |
 | **Sibilance** | Reduction, 0 to 12 dB | A sound whose top (above 4 kHz) weighs more than its middle. Only the top is turned down, the more so as the sibilant is loud against the notes. |
 | **Breaths** | Reduction, 0 to 30 dB | A sound without pitch, at least 12 dB under the loud notes, that is not a sibilant and lasts at least 70 ms. Turned down, not cut. |
@@ -88,10 +88,14 @@ a note is a consonant. Most of the delay comes from there.
 - **Noise**: the spectrum of the noise is followed by minima-controlled recursive averaging
   (I. Cohen and B. Berdugo, *Noise estimation by minima controlled recursive averaging for robust
   speech enhancement*, IEEE Signal Processing Letters, 2002), restricted here to the frames
-  without a note so that a held note is never taken for noise; Wiener gain on the
-  decision-directed estimate (Y. Ephraim and D. Malah, *Speech enhancement using a minimum
-  mean-square error short-time spectral amplitude estimator*, IEEE Trans. ASSP, 1984), which
-  avoids "musical" noise.
+  without a note so that a held note is never taken for noise; the signal-to-noise ratio of each
+  band comes from the decision-directed estimate (Y. Ephraim and D. Malah, *Speech enhancement
+  using a minimum mean-square error short-time spectral amplitude estimator*, IEEE Trans. ASSP,
+  1984), which avoids "musical" noise. The gain is not Wiener's, which takes a little off
+  everything that is not far above the noise: it is the reduction asked for under −3 dB of
+  signal-to-noise ratio, nothing at all above +9 dB, and moves smoothly from one to the other. On
+  the test takes, what is removed during the notes is thus at the same level as what is removed
+  in the gaps.
 - **Clicks**: detection by the error of a linear predictor and least-squares interpolation
   (S. Godsill and P. Rayner, *Digital Audio Restoration*, Springer, 1998). A voice adds a
   difficulty: the predictor is wrong at each closing of the vocal folds too. So the error is

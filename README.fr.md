@@ -35,7 +35,7 @@ Tout ce qui suit a été vérifié par la mesure seulement.
 
 | Mesuré sur signaux construits | Réglage | Résultat |
 |---|---|---|
-| Souffle à −55 dBFS entre deux phrases | Bruit 12 dB | −12,0 dB dans le silence, −7 dB sous la voix, voix à 0,0 dB |
+| Souffle à −55 dBFS entre deux phrases | Bruit 12 dB | −11,9 dB dans le silence, −7 dB sous la voix, voix à 0,0 dB |
 | Ronflette (100 Hz et harmoniques) | Bruit 12 dB | −12,0 dB dans le silence, voix à 0,0 dB |
 | Respiration de 300 ms, 30 dB sous la voix | Respirations 12 dB | −12,0 dB ; consonne de 40 ms collée à une note : 0,0 dB |
 | « s » de 120 ms, 12 dB sous la voix | Sifflantes 6 dB | −5,4 dB sur le « s », voix à 0,0 dB |
@@ -59,7 +59,7 @@ Dans l'ordre où le son les traverse. Le titre de chaque carte est son interrupt
 |---|---|---|
 | **Coupe-bas** (hors service au départ) | Fréquence, 20 à 250 Hz | Coupe sous la fréquence choisie, à 12 dB par octave. |
 | **Clics** | Sensibilité, 0 à 100 % | Les claquements de langue et de lèvres, jusqu'à 3 ms. Ils sont retrouvés parce que la voix ne peut pas les produire, puis redessinés d'après ce qui les entoure. Trop haut, des attaques de consonnes sont adoucies. |
-| **Bruit** | Réduction, 0 à 30 dB | Le spectre du bruit est appris en continu entre les notes ; chaque bande est baissée de ce que le bruit y pèse, jamais de plus que la valeur choisie. Il faut une ou deux secondes de pause pour l'apprendre. |
+| **Bruit** | Réduction, 0 à 30 dB | Le spectre du bruit est appris en continu entre les notes. Une bande au niveau du bruit est baissée de la valeur choisie ; une bande qui le dépasse de 9 dB ou plus n'est pas touchée du tout, pour que rien de la voix ne parte avec le bruit. Il faut une ou deux secondes de pause pour l'apprendre. |
 | **Plosives** | Réduction, 0 à 24 dB | Quand le bas du spectre (sous 120 Hz) saute au-dessus de son habitude et l'emporte sur le reste, il est baissé le temps du coup. Rien n'est touché au-dessus de 260 Hz. |
 | **Sifflantes** | Réduction, 0 à 12 dB | Un son dont le haut (au-dessus de 4 kHz) pèse plus que le milieu. Seul le haut est baissé, d'autant plus que la sifflante est forte par rapport aux notes. |
 | **Respirations** | Réduction, 0 à 30 dB | Un son sans hauteur, au moins 12 dB sous les notes fortes, qui n'est pas une sifflante et dure au moins 70 ms. Baissé, pas coupé. |
@@ -91,10 +91,14 @@ souffle qui devient une note est une consonne. C'est de là que vient l'essentie
 - **Bruit** : suivi du spectre du bruit par moyenne récursive contrôlée par les minima
   (I. Cohen et B. Berdugo, *Noise estimation by minima controlled recursive averaging for robust
   speech enhancement*, IEEE Signal Processing Letters, 2002), limité ici aux trames sans note pour
-  qu'une note tenue ne soit jamais prise pour du bruit ; gain de Wiener sur l'estimation « dirigée
-  par la décision » (Y. Ephraim et D. Malah, *Speech enhancement using a minimum mean-square error
-  short-time spectral amplitude estimator*, IEEE Trans. ASSP, 1984), qui évite le bruit
-  « musical ».
+  qu'une note tenue ne soit jamais prise pour du bruit ; rapport signal sur bruit de chaque bande
+  estimé de façon « dirigée par la décision » (Y. Ephraim et D. Malah, *Speech enhancement using a
+  minimum mean-square error short-time spectral amplitude estimator*, IEEE Trans. ASSP, 1984), ce
+  qui évite le bruit « musical ». Le gain n'est pas celui de Wiener, qui retire un peu de tout ce
+  qui n'est pas très au-dessus du bruit : il vaut la réduction demandée sous −3 dB de rapport
+  signal sur bruit, rien du tout au-dessus de +9 dB, et passe en douceur de l'un à l'autre. Sur
+  les prises d'essai, ce qui est retiré pendant les notes est ainsi au même niveau que ce qui est
+  retiré dans les silences.
 - **Clics** : détection par l'erreur d'un prédicteur linéaire et interpolation au sens des
   moindres carrés (S. Godsill et P. Rayner, *Digital Audio Restoration*, Springer, 1998). Une
   voix ajoute une difficulté : le prédicteur se trompe aussi à chaque fermeture des cordes

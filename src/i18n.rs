@@ -87,7 +87,7 @@ const FR: Strings = Strings {
     parts: ["COUPE-BAS", "BRUIT", "CLICS", "PLOSIVES", "SIFFLANTES", "RESPIRATIONS", "SILENCES"],
     part_tips: [
         "Coupe ce qui est sous la fréquence choisie, à 12 dB par octave : ronflements, chocs sur le pied de micro.",
-        "Le bruit de fond : souffle, ventilation, ronflette. Son spectre est appris entre les notes, puis chaque bande est baissée de ce que le bruit y pèse. La voix n'est pas touchée là où elle domine.",
+        "Le bruit de fond : souffle, ventilation, ronflette. Son spectre est appris entre les notes. Une bande au niveau du bruit est baissée ; une bande qui le dépasse nettement n'est pas touchée du tout.",
         "Les clics de bouche : claquements de langue et de lèvres, quelques millièmes de seconde. Ils sont retrouvés parce que la voix ne peut pas les produire, et redessinés d'après ce qui les entoure.",
         "Les plosives : le souffle d'un « p » ou d'un « b » qui frappe la capsule. Seul le bas du spectre est baissé, le temps du coup.",
         "Les sifflantes : « s », « ch », « z ». Seul le haut du spectre est baissé, et d'autant plus que la sifflante est forte par rapport à la voix.",
@@ -126,7 +126,7 @@ const EN: Strings = Strings {
     parts: ["LOW CUT", "NOISE", "CLICKS", "POPS", "SIBILANCE", "BREATHS", "GAPS"],
     part_tips: [
         "Cuts what lies under the chosen frequency, at 12 dB per octave: rumble, knocks on the microphone stand.",
-        "The background noise: hiss, fans, hum. Its spectrum is learned between the notes, then each band is turned down by what the noise weighs in it. The voice is left alone where it dominates.",
+        "The background noise: hiss, fans, hum. Its spectrum is learned between the notes. A band at the level of the noise is turned down; a band that stands clear of it is not touched at all.",
         "Mouth clicks: tongue and lip smacks, a few thousandths of a second. They are found because a voice cannot make them, and drawn again from what surrounds them.",
         "Pops: the blast of a \"p\" or a \"b\" hitting the capsule. Only the bottom of the spectrum is turned down, for as long as the blow lasts.",
         "Sibilants: \"s\", \"sh\", \"z\". Only the top of the spectrum is turned down, and the more so as the sibilant is loud against the voice.",

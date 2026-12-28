@@ -117,7 +117,7 @@ const MIDDLE_HZ: (f64, f64) = (200.0, 4_000.0);
 const TOP_HZ: (f64, f64) = (4_000.0, 14_000.0);
 
 /// A breath stands at least this far under the loud notes, and lasts at least this long.
-const BREATH_UNDER_VOICE_DB: f64 = 12.0;
+const BREATH_UNDER_VOICE_DB: f64 = 9.0;
 const BREATH_SECONDS: f64 = 0.07;
 /// Under this length it is only a breath if its end is in sight and no note starts within
 /// this long of it.

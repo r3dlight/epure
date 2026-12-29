@@ -14,8 +14,8 @@ analysis beforehand. The price is a fixed delay of 139 ms at 48 kHz, which the h
 
 ## Status
 
-Épure is brand new: this is its first version, and **nobody has listened to it yet**. All that
-follows was checked by measurement only.
+Épure is new. Its author listens to it in Bitwig Studio on real sung takes, and what is heard
+there is corrected as the work goes. What follows was checked by measurement.
 
 - By the automatic tests, on built signals (a synthetic voice, filtered noises): what each part
   takes off and what it leaves (table below), exact reconstruction with everything off, the
@@ -24,8 +24,7 @@ follows was checked by measurement only.
 - On four real takes of a sung voice (48 kHz, 24 bits): the breaths, sibilants and gaps found are
   plausible in number and in length. On one of them, measured band by band, the notes are left
   alone (0.0 dB of change from 150 Hz to 1.5 kHz over the sung passages, 0.5 to 0.9 dB above
-  1.5 kHz, where the sibilant and noise parts act). Nobody has checked by ear that each mark
-  falls on the right sound.
+  1.5 kHz, where the sibilant and noise parts act).
 - The interface, on captures of the standalone program, in French and in English.
 - The CLAP plugin passes clap-validator (see [Validation](#validation)), including as a debug
   build, where any memory allocation while processing aborts the program.

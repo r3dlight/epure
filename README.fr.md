@@ -16,8 +16,8 @@ compense.
 
 ## État du projet
 
-Épure est tout neuf : c'est sa première version, et **elle n'a encore été écoutée par personne**.
-Tout ce qui suit a été vérifié par la mesure seulement.
+Épure est neuf. Son auteur l'écoute dans Bitwig Studio sur de vraies prises de voix chantée, et
+ce qui s'y entend est corrigé au fil du travail. Ce qui suit a été vérifié par la mesure.
 
 - Par les tests automatiques, sur des signaux construits (voix de synthèse, bruits filtrés) :
   ce que chaque partie retire et ce qu'elle laisse (tableau ci-dessous), la reconstruction exacte
@@ -27,8 +27,7 @@ Tout ce qui suit a été vérifié par la mesure seulement.
 - Sur quatre vraies prises de voix chantée (48 kHz, 24 bits) : les respirations, sifflantes et
   silences trouvés sont plausibles en nombre et en durée. Sur l'une d'elles, mesurée bande par
   bande, les notes ne sont pas touchées (0,0 dB d'écart de 150 Hz à 1,5 kHz sur les passages
-  chantés, 0,5 à 0,9 dB au-dessus de 1,5 kHz, où agissent les sifflantes et le bruit). Personne
-  n'a vérifié à l'oreille que chaque marque tombe sur le bon son.
+  chantés, 0,5 à 0,9 dB au-dessus de 1,5 kHz, où agissent les sifflantes et le bruit).
 - L'interface, sur des captures du binaire autonome, en français et en anglais.
 - Le plugin CLAP passe clap-validator (voir [Validation](#validation)), y compris en version de
   débogage, où toute allocation de mémoire pendant le traitement arrête le programme.
